@@ -1,0 +1,227 @@
+# exec-conduit
+
+[English](README.md) | 中文
+
+纯头文件（header-only）、基于 Sender/Receiver 原生设计的异步通道、可组合异步流管道与回调桥接库，同时支持 **NVIDIA `stdexec`** 与 **C++26 `std::execution`**。
+
+## 模块一览
+
+- **通道**（`exec_conduit/channels/`）：侵入式等待节点（挂起零堆分配），支持完整的 `stop_token` 取消语义。
+  - `oneshot` — 单值通道（`send`、`send_error`、`close`、`receiver_detached`）。
+  - `mpsc` — 无界、有界（背压）与会合（`capacity == 0`）通道。
+  - `broadcast` — 多生产者多消费者环形缓冲通道，每个 receiver 独立游标，支持 `broadcast_lagged` 落后感知。
+  - `watch` — 单生产者多消费者最新值通道，带版本号与 `mark_changed()`。
+- **异步流**（`exec_conduit/stream/async_stream.hpp`）：基于 `operator|` 静态组合的 sender 原生流管道。
+  - 源：`empty`、`once`、`from_vector`、`interval_on`。
+  - 算子：`async_map`、`async_filter`、`async_take`、`async_take_while`、`async_skip`、`async_skip_while`、`async_scan`、`async_flat_map`、`async_zip`、`merge`、`async_merge`（`stdexec` 后端）。
+  - 消费者：`async_for_each`、`async_fold`、`collect`、`count`、`first`、`subscribe`（受 `EXEC_CONDUIT_HAS_TASK` / `EXEC_CONDUIT_HAS_ASYNC_SCOPE` 控制）。
+  - 类型擦除与扇入：`AnyAsyncStream`（内部使用自家 `exec_conduit::AnySender`）、`StreamMap`。
+- **通用工具**（`exec_conduit/utils/`）：
+  - `AnySender<T, SenderSbo, OpSbo>` — 仅可移动的类型擦除 sender，可配置内联 SBO（**不依赖 Boost**）。
+  - `HeldOperation` / `hold_operation`。
+  - `start_with_receiver`。
+- **回调桥接**（`exec_conduit/bridge/`，feature `bridge`，**默认开启**）：
+  - `CallbackSender` / `callback_sender` / `bridge_sender` — 把回调风格异步 API 包装成可取消的 P2300 sender（使用 `boost::detail::spinlock`）。
+  - `move_only_function` — 工具链提供 `std::move_only_function` 时直接别名，否则使用内置 SBO 回退实现。
+
+## 使用示例
+
+完整可编译运行的示例见 [`examples/quickstart.cpp`](examples/quickstart.cpp)，构建时传入 `-DEXEC_CONDUIT_BUILD_EXAMPLES=ON` 即可。
+
+### 1. `oneshot` — 单次值传递
+
+```cpp
+#include <exec_conduit/channels/oneshot.hpp>
+
+auto [tx, rx] = exec_conduit::oneshot::channel<std::string>();
+
+std::jthread worker([tx = std::move(tx)]() mutable {
+    tx.send("pong");
+});
+
+auto res = exec_conduit::exec::sync_wait(std::move(rx));
+// std::get<0>(*res) == std::optional<std::string>{"pong"}
+// 若调用 tx.close()，接收端会收到 std::nullopt。
+// 若调用 tx.send_error(ep)，则会通过 set_error(ep) 传递错误。
+```
+
+### 2. `mpsc` — 有界背压与会合通道
+
+```cpp
+#include <exec_conduit/channels/mpsc.hpp>
+#include <exec_conduit/stream/async_stream.hpp>
+
+// capacity == 0 表示会合模式（rendezvous）：值直接从 sender 交给挂起的 receiver。
+auto [tx, rx] = exec_conduit::mpsc::bounded<int>(2);
+
+std::jthread producer([tx]() mutable {
+    for (int i = 1; i <= 4; ++i) {
+        // 缓冲区满时挂起而不是阻塞线程。
+        // 在协程中可直接写：bool ok = co_await tx.send(i);
+        exec_conduit::exec::sync_wait(tx.send(i));
+    }
+    tx.close();
+});
+
+// Receiver 直接满足 async_stream concept。
+auto values = exec_conduit::exec::sync_wait(exec_conduit::collect(std::move(rx)));
+// std::get<0>(*values) == std::vector<int>{1, 2, 3, 4}
+```
+
+### 3. `broadcast` — 多消费者广播与 lagging 感知
+
+```cpp
+#include <exec_conduit/channels/broadcast.hpp>
+#include <exec_conduit/stream/async_stream.hpp>
+
+auto [tx, rx_fast] = exec_conduit::broadcast::channel<int>(2);
+auto rx_slow = tx.subscribe(); // 仅接收 subscribe() 之后发送的值
+
+tx.send(1);
+tx.send(2);
+tx.send(3); // 逐出 1；慢消费者落后
+tx.close();
+
+try {
+    exec_conduit::exec::sync_wait(rx_slow.next());
+} catch (const exec_conduit::broadcast::broadcast_lagged &e) {
+    // e.skipped == 1；游标自动跳到最旧的保留元素（2）。
+}
+
+auto remaining = exec_conduit::exec::sync_wait(exec_conduit::collect(std::move(rx_slow)));
+// std::get<0>(*remaining) == std::vector<int>{2, 3}
+```
+
+### 4. `watch` — 最新值状态 / 配置通知
+
+```cpp
+#include <exec_conduit/channels/watch.hpp>
+
+auto [tx, rx] = exec_conduit::watch::channel<std::string>("v1");
+auto current = rx.borrow(); // std::optional<std::string>{"v1"}
+
+std::jthread updater([&tx] {
+    tx.send("v2");
+});
+
+auto updated = exec_conduit::exec::sync_wait(rx.next());
+// std::get<0>(*updated) == std::optional<std::string>{"v2"}
+// 若希望下一次 pull 立即重新读取当前值，可调用 rx.mark_changed()。
+```
+
+### 5. 可组合异步流管道与 `StreamMap`
+
+```cpp
+#include <exec_conduit/stream/async_stream.hpp>
+
+namespace ec = exec_conduit;
+
+// 静态组合：无虚函数调用，无每级堆分配。
+auto pipeline = ec::from_vector(std::vector<int>{1, 2, 3, 4, 5, 6})
+                | ec::async_map([](int v) { return v * 2; })
+                | ec::async_filter([](int v) { return v > 4; })
+                | ec::async_take(3);
+
+auto sum = ec::exec::sync_wait(ec::async_fold(std::move(pipeline), 0, std::plus<>{}));
+// std::get<0>(*sum) == 24 (6 + 8 + 10)
+
+// 多路复用多个具名异构流（内部使用 ec::AnySender 做类型擦除）。
+ec::StreamMap<int> map;
+map.insert("alpha", ec::from_vector(std::vector<int>{1, 2}));
+map.insert("beta", ec::once(99) | ec::async_map([](int v) { return v + 1; }));
+auto entries = ec::exec::sync_wait(ec::collect(std::move(map)));
+```
+
+### 6. 推送式消费 `subscribe`（`stdexec` 后端）
+
+```cpp
+auto sub = ec::subscribe(
+    ec::from_vector(std::vector<int>{3, 4, 5}),
+    [](int v) { /* on_next */ },
+    [] { /* on_done */ });
+
+ec::exec::sync_wait(sub.on_empty());
+```
+
+### 7. `bridge_sender` — 把回调 API 桥接为可取消 sender
+
+需要 `bridge` feature（默认开启）。
+
+```cpp
+#include <exec_conduit/bridge/callback_sender.hpp>
+
+std::jthread io_thread;
+auto sender = exec_conduit::bridge_sender<std::string>([&io_thread](auto complete) {
+    auto cancelled = std::make_shared<std::atomic<bool>>(false);
+    io_thread = std::jthread([cancelled, h = std::move(complete)]() mutable {
+        if (!cancelled->load()) {
+            h("callback result");
+        }
+    });
+    // aborter 必须幂等、非阻塞且不抛异常。
+    return exec_conduit::CallbackAbortFn{[cancelled] { cancelled->store(true); }};
+});
+
+auto res = exec_conduit::exec::sync_wait(std::move(sender));
+// 通过 stop_token 取消时会调用 aborter 并以 set_stopped() 完成。
+```
+
+### 8. `AnySender` — 不依赖 Boost 的 SBO 类型擦除 sender
+
+```cpp
+#include <exec_conduit/utils/any_sender.hpp>
+
+exec_conduit::AnySender<int> erased =
+    exec_conduit::exec::just(21) | exec_conduit::exec::then([](int v) { return v * 2; });
+
+auto res = exec_conduit::exec::sync_wait(std::move(erased));
+// std::get<0>(*res) == 42
+```
+
+## 后端切换（`stdexec` vs C++26 `std::execution`）
+
+所有头文件都通过 [`exec_compat.hpp`](include/exec_conduit/exec_compat.hpp) 统一从 `exec_conduit::exec` 取用 P2300 原语：
+
+- 核心 sender / receiver 类型与算法映射到 `stdexec::*` 或 `std::execution::*`。
+- `stop_token` 系列映射到 `stdexec::*` 或 `std::*`（C++26 的 `<stop_token>`）。
+- 非通用扩展（`task`、`async_scope`）通过 `EXEC_CONDUIT_HAS_TASK` 和 `EXEC_CONDUIT_HAS_ASYNC_SCOPE` 条件保护。
+
+### CMake 选项
+
+| 选项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `EXEC_CONDUIT_USE_STD_EXECUTION` | `OFF` | 使用 C++26 `<execution>` + `<stop_token>` 替代 `stdexec` |
+| `EXEC_CONDUIT_ENABLE_BRIDGE` | `ON` | 启用回调桥接头文件（依赖 `Boost::smart_ptr`） |
+| `EXEC_CONDUIT_BUILD_TESTS` | `ON`（顶层工程时） | 构建 Catch2 单元测试 |
+| `EXEC_CONDUIT_BUILD_EXAMPLES` | `OFF` | 构建 `examples/quickstart.cpp` |
+
+### CMake 接入
+
+```cmake
+find_package(exec-conduit CONFIG REQUIRED)
+target_link_libraries(my_app PRIVATE exec_conduit::exec_conduit)
+```
+
+### vcpkg 使用
+
+```json
+{
+  "dependencies": [
+    "exec-conduit"
+  ]
+}
+```
+
+- 默认 features：`stdexec`、`bridge`。
+- 只要通道 + 流 + `AnySender`（不引入 Boost）：
+  ```json
+  { "name": "exec-conduit", "default-features": false, "features": ["stdexec"] }
+  ```
+- 使用 C++26 `std::execution` 后端（不开启 `bridge` 时零第三方依赖）：
+  ```json
+  { "name": "exec-conduit", "default-features": false, "features": ["std-execution"] }
+  ```
+
+## 许可证
+
+MIT License — 详见 [`LICENSE`](LICENSE)。

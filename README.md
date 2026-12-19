@@ -1,5 +1,7 @@
 # exec-conduit
 
+English | [中文](README.zh-CN.md)
+
 Header-only, sender/receiver-native async channels, composable stream pipelines, and callback bridges for **NVIDIA `stdexec`** and **C++26 `std::execution`**.
 
 ## What's Inside
