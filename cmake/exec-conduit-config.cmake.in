@@ -1,0 +1,17 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+
+set(EXEC_CONDUIT_USE_STD_EXECUTION @EXEC_CONDUIT_USE_STD_EXECUTION@)
+set(EXEC_CONDUIT_ENABLE_BRIDGE @EXEC_CONDUIT_ENABLE_BRIDGE@)
+
+if(NOT EXEC_CONDUIT_USE_STD_EXECUTION)
+    find_dependency(stdexec CONFIG)
+endif()
+
+if(EXEC_CONDUIT_ENABLE_BRIDGE)
+    find_dependency(boost_smart_ptr CONFIG)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/exec-conduit-targets.cmake")
+check_required_components(exec-conduit)

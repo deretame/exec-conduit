@@ -1,0 +1,35 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "exec-conduit",
+  "version-semver": "0.1.0",
+  "description": "Sender/receiver-native async channels, composable streams, and callback bridges for stdexec and C++26 std::execution",
+  "license": "MIT",
+  "supports": "!uwp",
+  "default-features": [
+    "stdexec",
+    "bridge"
+  ],
+  "features": {
+    "stdexec": {
+      "description": "Use NVIDIA stdexec as the sender/receiver backend (mutually exclusive with std-execution)",
+      "dependencies": [
+        "stdexec"
+      ]
+    },
+    "std-execution": {
+      "description": "Use C++26 <execution> and <stop_token> instead of stdexec (mutually exclusive with stdexec)"
+    },
+    "bridge": {
+      "description": "Enable callback-to-sender bridge headers (callback_sender.hpp, move_only_function.hpp)",
+      "dependencies": [
+        "boost-smart-ptr"
+      ]
+    },
+    "tests": {
+      "description": "Dependencies required to build unit tests",
+      "dependencies": [
+        "catch2"
+      ]
+    }
+  }
+}
