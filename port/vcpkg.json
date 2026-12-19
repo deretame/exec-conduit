@@ -16,19 +16,10 @@
     }
   ],
   "default-features": [
-    "stdexec",
-    "bridge"
+    "bridge",
+    "stdexec"
   ],
   "features": {
-    "stdexec": {
-      "description": "Use NVIDIA stdexec as the sender/receiver backend (mutually exclusive with std-execution)",
-      "dependencies": [
-        "stdexec"
-      ]
-    },
-    "std-execution": {
-      "description": "Use C++26 <execution> and <stop_token> instead of stdexec (mutually exclusive with stdexec)"
-    },
     "bridge": {
       "description": "Enable callback-to-sender bridge headers (callback_sender.hpp, move_only_function.hpp)",
       "dependencies": [
@@ -39,6 +30,15 @@
       "description": "Enable mpsc::lockfree_unbounded backed by moodycamel::ConcurrentQueue",
       "dependencies": [
         "concurrentqueue"
+      ]
+    },
+    "std-execution": {
+      "description": "Use C++26 <execution> and <stop_token> instead of stdexec (mutually exclusive with stdexec)"
+    },
+    "stdexec": {
+      "description": "Use NVIDIA stdexec as the sender/receiver backend (mutually exclusive with std-execution)",
+      "dependencies": [
+        "stdexec"
       ]
     }
   }
