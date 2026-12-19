@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(exec-conduit VERSION 0.2.0 LANGUAGES CXX)
+project(exec-conduit VERSION 0.2.1 LANGUAGES CXX)
 
 include(CMakePackageConfigHelpers)
 include(GNUInstallDirs)
@@ -27,12 +27,34 @@ if(EXEC_CONDUIT_ENABLE_CONCURRENTQUEUE)
     find_package(unofficial-concurrentqueue CONFIG REQUIRED)
 endif()
 
+set(EXEC_CONDUIT_USE_STD_EXECUTION_VALUE 0)
+if(EXEC_CONDUIT_USE_STD_EXECUTION)
+    set(EXEC_CONDUIT_USE_STD_EXECUTION_VALUE 1)
+endif()
+
+set(EXEC_CONDUIT_ENABLE_BRIDGE_VALUE 0)
+if(EXEC_CONDUIT_ENABLE_BRIDGE)
+    set(EXEC_CONDUIT_ENABLE_BRIDGE_VALUE 1)
+endif()
+
+set(EXEC_CONDUIT_ENABLE_CONCURRENTQUEUE_VALUE 0)
+if(EXEC_CONDUIT_ENABLE_CONCURRENTQUEUE)
+    set(EXEC_CONDUIT_ENABLE_CONCURRENTQUEUE_VALUE 1)
+endif()
+
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/config.hpp.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/include/exec_conduit/config.hpp"
+    @ONLY
+)
+
 add_library(exec_conduit INTERFACE)
 add_library(exec_conduit::exec_conduit ALIAS exec_conduit)
 
 target_include_directories(exec_conduit
     INTERFACE
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 
@@ -68,6 +90,10 @@ install(TARGETS exec_conduit
 
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/"
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+)
+
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/include/exec_conduit/config.hpp"
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/exec_conduit"
 )
 
 install(EXPORT exec-conduit-targets

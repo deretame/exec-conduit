@@ -10,7 +10,13 @@
 // std::execution::. Explicit per-symbol imports keep every header backend
 // agnostic without macro-rewriting prefixes.
 
-#if defined(EXEC_CONDUIT_USE_STD_EXECUTION)
+#if defined(__has_include)
+    #if __has_include(<exec_conduit/config.hpp>)
+        #include <exec_conduit/config.hpp>
+    #endif
+#endif
+
+#if defined(EXEC_CONDUIT_USE_STD_EXECUTION) && EXEC_CONDUIT_USE_STD_EXECUTION
     #include <execution>
     #include <stop_token>
 
@@ -42,7 +48,7 @@
 
 namespace exec_conduit::exec {
 
-#if defined(EXEC_CONDUIT_USE_STD_EXECUTION)
+#if defined(EXEC_CONDUIT_USE_STD_EXECUTION) && EXEC_CONDUIT_USE_STD_EXECUTION
 
 // Core P2300 tags & concepts
 using std::execution::operation_state_tag;
