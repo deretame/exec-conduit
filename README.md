@@ -7,14 +7,14 @@ Header-only, sender/receiver-native async channels, composable stream pipelines,
 ## What's Inside
 
 - **Channels** (`exec_conduit/channels/`): intrusive wait nodes (zero heap allocation on suspend) and full stop-token cancellation.
-  - `oneshot` — single-value channel (`send`, `send_error`, `close`, `receiver_detached`).
-  - `mpsc` — unbounded, bounded (backpressure), and rendezvous (`capacity == 0`) channels.
-  - `broadcast` — MPMC ring-buffered channel with per-receiver cursors and `broadcast_lagged`.
-  - `watch` — SPMC latest-value channel with version tracking and `mark_changed()`.
+  - `oneshot` — lock-free atomic single-value channel with intrusive refcounting (`send`, `send_error`, `close`, `receiver_detached`).
+  - `mpsc` — unbounded (strict global FIFO), bounded (contiguous ring buffer + backpressure), rendezvous (`capacity == 0`), `try_recv_batch`, and optional `lockfree_unbounded` (feature `concurrentqueue`, per-producer FIFO backed by `moodycamel::ConcurrentQueue`).
+  - `broadcast` — MPMC contiguous ring-buffered channel with per-receiver cursors, zero-alloc intrusive wakeups, and `broadcast_lagged`.
+  - `watch` — SPMC latest-value channel with version tracking, `mark_changed()`, zero-alloc intrusive wakeups, and lock-free atomic `borrow()` for small lock-free trivially copyable types.
 - **Async Streams** (`exec_conduit/stream/async_stream.hpp`): statically composed sender-native pipelines with `operator|`.
   - Sources: `empty`, `once`, `from_vector`, `interval_on`.
   - Adaptors: `async_map`, `async_filter`, `async_take`, `async_take_while`, `async_skip`, `async_skip_while`, `async_scan`, `async_flat_map`, `async_zip`, `merge`, `async_merge` (`stdexec` backend).
-  - Consumers: `async_for_each`, `async_fold`, `collect`, `count`, `first`, `subscribe` (guarded by `EXEC_CONDUIT_HAS_TASK` / `EXEC_CONDUIT_HAS_ASYNC_SCOPE`).
+  - Consumers: `async_for_each`, `async_fold`, `collect`, `count`, `first` (pure stack-safe trampoline senders, zero coroutine frame — work without `task`); `subscribe` (guarded by `EXEC_CONDUIT_HAS_TASK && EXEC_CONDUIT_HAS_ASYNC_SCOPE`).
   - Erasure & fan-in: `AnyAsyncStream` (powered by `exec_conduit::AnySender`), `StreamMap`.
 - **Utilities** (`exec_conduit/utils/`):
   - `AnySender<T, SenderSbo, OpSbo>` — move-only type-erased sender with configurable inline SBO (no Boost dependency).
@@ -192,6 +192,7 @@ All headers go through [`exec_compat.hpp`](include/exec_conduit/exec_compat.hpp)
 | --- | --- | --- |
 | `EXEC_CONDUIT_USE_STD_EXECUTION` | `OFF` | Use C++26 `<execution>` + `<stop_token>` instead of `stdexec` |
 | `EXEC_CONDUIT_ENABLE_BRIDGE` | `ON` | Enable callback bridge headers (`Boost::smart_ptr`) |
+| `EXEC_CONDUIT_ENABLE_CONCURRENTQUEUE` | `OFF` | Enable `mpsc::lockfree_unbounded` (`unofficial::concurrentqueue`) |
 | `EXEC_CONDUIT_BUILD_TESTS` | `ON` (top-level) | Build Catch2 unit tests |
 | `EXEC_CONDUIT_BUILD_EXAMPLES` | `OFF` | Build `examples/quickstart.cpp` |
 
@@ -213,6 +214,10 @@ target_link_libraries(my_app PRIVATE exec_conduit::exec_conduit)
 ```
 
 - Default features: `stdexec`, `bridge`.
+- Enable high-throughput lock-free `mpsc::lockfree_unbounded` (per-producer FIFO):
+  ```json
+  { "name": "exec-conduit", "features": ["concurrentqueue"] }
+  ```
 - Channels + streams + `AnySender` without Boost:
   ```json
   { "name": "exec-conduit", "default-features": false, "features": ["stdexec"] }

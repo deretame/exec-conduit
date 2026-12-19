@@ -9,9 +9,11 @@
 #include <atomic>
 #include <chrono>
 #include <exception>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -21,12 +23,13 @@ namespace ex = exec_conduit::exec;
 
 namespace {
 
-template <typename T> std::optional<T> run_task(ex::task<T> t) {
-    auto res = ex::sync_wait(std::move(t));
+template <ex::sender S> auto run_task(S &&s) {
+    auto res = ex::sync_wait(std::forward<S>(s));
+    using Value = std::decay_t<decltype(std::get<0>(*res))>;
     if (!res) {
-        return std::nullopt;
+        return std::optional<Value>{};
     }
-    return std::get<0>(std::move(*res));
+    return std::optional<Value>{std::get<0>(std::move(*res))};
 }
 
 template <typename T> struct StopEnv {
@@ -223,6 +226,40 @@ TEST_CASE("mpsc bounded rendezvous direct handoff", "[mpsc]") {
     REQUIRE(send_res.has_value());
     REQUIRE(std::get<0>(*send_res));
     REQUIRE(received.value() == 99);
+}
+
+TEST_CASE("mpsc try_recv_batch drains items and wakes parked bounded senders", "[mpsc]") {
+    auto [tx, rx] = ec::mpsc::bounded<int>(2);
+    REQUIRE(std::get<0>(*ex::sync_wait(tx.send(1))));
+    REQUIRE(std::get<0>(*ex::sync_wait(tx.send(2))));
+
+    std::atomic<bool> third_done{false};
+    std::thread producer([&] {
+        auto r = ex::sync_wait(tx.send(3));
+        REQUIRE(r.has_value());
+        REQUIRE(std::get<0>(*r));
+        third_done.store(true);
+    });
+
+    // Wait briefly so producer parks on the full ring buffer.
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    std::vector<int> batch;
+    std::size_t n = rx.try_recv_batch(std::back_inserter(batch), 8);
+    producer.join();
+
+    REQUIRE(third_done.load());
+    REQUIRE(n == 3u);
+    REQUIRE(batch == std::vector<int>{1, 2, 3});
+}
+
+TEST_CASE("watch supports non-trivial types without atomic fast path", "[watch]") {
+    auto [tx, rx] = ec::watch::channel<std::string>("alpha");
+    REQUIRE(rx.borrow().value() == "alpha");
+    REQUIRE(tx.send("beta"));
+    REQUIRE(rx.borrow().value() == "beta");
+    auto res = ex::sync_wait(rx.next());
+    REQUIRE(res.has_value());
+    REQUIRE(std::get<0>(*res).value() == "beta");
 }
 
 // ---------------------------------------------------------------------------

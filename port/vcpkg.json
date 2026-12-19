@@ -1,6 +1,6 @@
 {
   "name": "exec-conduit",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Sender/receiver-native async channels, composable streams, and callback bridges for stdexec and C++26 std::execution",
   "homepage": "https://github.com/deretame/exec-conduit",
   "license": "MIT",
@@ -33,6 +33,12 @@
       "description": "Enable callback-to-sender bridge headers (callback_sender.hpp, move_only_function.hpp)",
       "dependencies": [
         "boost-smart-ptr"
+      ]
+    },
+    "concurrentqueue": {
+      "description": "Enable mpsc::lockfree_unbounded backed by moodycamel::ConcurrentQueue",
+      "dependencies": [
+        "concurrentqueue"
       ]
     }
   }

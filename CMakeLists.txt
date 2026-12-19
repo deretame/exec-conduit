@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(exec-conduit VERSION 0.1.0 LANGUAGES CXX)
+project(exec-conduit VERSION 0.2.0 LANGUAGES CXX)
 
 include(CMakePackageConfigHelpers)
 include(GNUInstallDirs)
@@ -8,6 +8,8 @@ option(EXEC_CONDUIT_USE_STD_EXECUTION
     "Use C++26 <execution> + <stop_token> instead of NVIDIA stdexec" OFF)
 option(EXEC_CONDUIT_ENABLE_BRIDGE
     "Enable callback bridge headers (requires boost-smart-ptr)" ON)
+option(EXEC_CONDUIT_ENABLE_CONCURRENTQUEUE
+    "Enable mpsc::lockfree_unbounded backed by moodycamel::ConcurrentQueue" OFF)
 option(EXEC_CONDUIT_BUILD_TESTS
     "Build exec-conduit unit tests" ${PROJECT_IS_TOP_LEVEL})
 option(EXEC_CONDUIT_BUILD_EXAMPLES
@@ -19,6 +21,10 @@ endif()
 
 if(EXEC_CONDUIT_ENABLE_BRIDGE)
     find_package(boost_smart_ptr CONFIG REQUIRED)
+endif()
+
+if(EXEC_CONDUIT_ENABLE_CONCURRENTQUEUE)
+    find_package(unofficial-concurrentqueue CONFIG REQUIRED)
 endif()
 
 add_library(exec_conduit INTERFACE)
@@ -43,6 +49,13 @@ if(EXEC_CONDUIT_ENABLE_BRIDGE)
     target_link_libraries(exec_conduit INTERFACE Boost::smart_ptr)
 else()
     target_compile_definitions(exec_conduit INTERFACE EXEC_CONDUIT_ENABLE_BRIDGE=0)
+endif()
+
+if(EXEC_CONDUIT_ENABLE_CONCURRENTQUEUE)
+    target_compile_definitions(exec_conduit INTERFACE EXEC_CONDUIT_ENABLE_CONCURRENTQUEUE=1)
+    target_link_libraries(exec_conduit INTERFACE unofficial::concurrentqueue::concurrentqueue)
+else()
+    target_compile_definitions(exec_conduit INTERFACE EXEC_CONDUIT_ENABLE_CONCURRENTQUEUE=0)
 endif()
 
 if(WIN32)
@@ -91,6 +104,9 @@ if(EXEC_CONDUIT_BUILD_TESTS)
     )
     if(EXEC_CONDUIT_ENABLE_BRIDGE)
         list(APPEND EXEC_CONDUIT_TEST_SOURCES tests/test_bridge.cpp)
+    endif()
+    if(EXEC_CONDUIT_ENABLE_CONCURRENTQUEUE)
+        list(APPEND EXEC_CONDUIT_TEST_SOURCES tests/test_lockfree.cpp)
     endif()
 
     add_executable(exec_conduit_tests ${EXEC_CONDUIT_TEST_SOURCES})

@@ -11,8 +11,8 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
-#include <vector>
 
 // Sender-native single-producer, multi-consumer latest-value channel
 // (tokio::watch style). New receivers start having already seen the current
@@ -23,6 +23,22 @@ namespace exec_conduit::watch {
 
 template <typename T>
 concept watch_value = channel_value<T> && std::copyable<T>;
+
+namespace detail {
+
+template <typename T,
+          bool = std::is_trivially_copyable_v<T> && std::is_default_constructible_v<T> &&
+                 std::is_copy_constructible_v<T> && std::is_copy_assignable_v<T>>
+struct is_atomic_watch_fast : std::false_type {};
+
+template <typename T>
+struct is_atomic_watch_fast<T, true> : std::bool_constant<std::atomic<T>::is_always_lock_free> {};
+
+template <typename T> inline constexpr bool kWatchAtomicFastPath = is_atomic_watch_fast<T>::value;
+
+struct EmptyAtomicSlot {};
+
+} // namespace detail
 
 template <watch_value T> class Receiver;
 template <watch_value T> class Sender;
@@ -46,12 +62,32 @@ template <watch_value T> struct State {
 
     mutable std::mutex mutex;
     T current;
+    using AtomicSlot = std::conditional_t<detail::kWatchAtomicFastPath<T>, std::atomic<T>,
+                                          detail::EmptyAtomicSlot>;
+#if defined(_MSC_VER)
+    [[msvc::no_unique_address]] AtomicSlot atomic_current{};
+#else
+    [[no_unique_address]] AtomicSlot atomic_current{};
+#endif
     std::uint64_t version = 1;
     bool closed = false;
     WaitNode *park_head = nullptr;
     WaitNode *park_tail = nullptr;
 
-    explicit State(T initial) : current(std::move(initial)) {}
+    explicit State(T initial) : current(std::move(initial)) {
+        if constexpr (detail::kWatchAtomicFastPath<T>) {
+            atomic_current.store(current, std::memory_order_relaxed);
+        }
+    }
+
+    std::optional<T> borrow() const {
+        if constexpr (detail::kWatchAtomicFastPath<T>) {
+            return atomic_current.load(std::memory_order_acquire);
+        } else {
+            std::lock_guard lock(mutex);
+            return current;
+        }
+    }
 
     void link(WaitNode *node) {
         node->prev = park_tail;
@@ -79,46 +115,52 @@ template <watch_value T> struct State {
     }
 
     bool store(T value) {
-        std::vector<WaitNode *> woken;
+        WaitNode *pending = nullptr;
         {
             std::lock_guard lock(mutex);
             if (closed) {
                 return false;
             }
             current = std::move(value);
+            if constexpr (detail::kWatchAtomicFastPath<T>) {
+                atomic_current.store(current, std::memory_order_release);
+            }
             ++version;
-            for (auto *node = park_head; node != nullptr;) {
-                auto *next = node->next;
-                unlink(node);
+            // Detach the entire wait list without heap allocation.
+            pending = park_head;
+            park_head = park_tail = nullptr;
+            for (auto *node = pending; node != nullptr; node = node->next) {
                 node->stage = WaitNode::Stage::kDone;
-                woken.push_back(node);
-                node = next;
             }
         }
-        for (auto *node : woken) {
+        while (pending != nullptr) {
+            auto *node = pending;
+            pending = pending->next;
+            node->prev = node->next = nullptr;
             node->complete();
         }
         return true;
     }
 
     void close() {
-        std::vector<WaitNode *> woken;
+        WaitNode *pending = nullptr;
         {
             std::lock_guard lock(mutex);
             if (closed) {
                 return;
             }
             closed = true;
-            for (auto *node = park_head; node != nullptr;) {
-                auto *next = node->next;
-                unlink(node);
+            pending = park_head;
+            park_head = park_tail = nullptr;
+            for (auto *node = pending; node != nullptr; node = node->next) {
                 node->stage = WaitNode::Stage::kDone;
                 node->closed = true;
-                woken.push_back(node);
-                node = next;
             }
         }
-        for (auto *node : woken) {
+        while (pending != nullptr) {
+            auto *node = pending;
+            pending = pending->next;
+            node->prev = node->next = nullptr;
             node->complete();
         }
     }
@@ -176,39 +218,61 @@ template <watch_value T, exec::receiver Rcvr> class WaitOpState : public State<T
             exec::set_value(std::move(receiver_), std::optional<T>());
             return;
         }
-        stop_callback_.emplace(exec::get_stop_token(exec::get_env(receiver_)), StopFn{this});
+        auto token = exec::get_stop_token(exec::get_env(receiver_));
+        if (token.stop_requested()) {
+            exec::set_stopped(std::move(receiver_));
+            return;
+        }
         enum class Outcome : unsigned char { kValue, kClosed, kViolation, kQueued, kStopped };
         Outcome outcome = Outcome::kQueued;
         std::optional<T> out;
-        {
-            std::lock_guard lock(state->mutex);
+        auto try_read_locked = [&]() -> Outcome {
             this->seen = *seen_;
-            if (stop_requested_) {
-                outcome = Outcome::kStopped;
-            } else if (*seen_ < state->version) {
+            if (*seen_ < state->version) {
                 out = state->current;
                 *seen_ = state->version;
-                outcome = Outcome::kValue;
-            } else if (state->closed) {
-                outcome = Outcome::kClosed;
-            } else {
-                bool duplicate = false;
-                for (auto *node = state->park_head; node != nullptr; node = node->next) {
-                    if (node != this && node->owner != nullptr && node->owner == this->owner) {
-                        duplicate = true;
-                        break;
-                    }
+                return Outcome::kValue;
+            }
+            if (state->closed) {
+                return Outcome::kClosed;
+            }
+            for (auto *node = state->park_head; node != nullptr; node = node->next) {
+                if (node != this && node->owner != nullptr && node->owner == this->owner) {
+                    return Outcome::kViolation;
                 }
-                if (duplicate) {
-                    outcome = Outcome::kViolation;
-                } else {
+            }
+            return Outcome::kQueued;
+        };
+        // Fast path: avoid stop_callback_ register/unregister when a new version is ready.
+        {
+            std::lock_guard lock(state->mutex);
+            outcome = try_read_locked();
+            if constexpr (std::same_as<StopToken, exec::never_stop_token>) {
+                if (outcome == Outcome::kQueued) {
                     this->stage = Node::Stage::kQueued;
                     state->link(this);
                 }
             }
         }
-        if (outcome != Outcome::kQueued) {
-            stop_callback_.reset();
+        if (outcome == Outcome::kQueued) {
+            if constexpr (!std::same_as<StopToken, exec::never_stop_token>) {
+                stop_callback_.emplace(token, StopFn{this});
+                {
+                    std::lock_guard lock(state->mutex);
+                    if (stop_requested_) {
+                        outcome = Outcome::kStopped;
+                    } else {
+                        outcome = try_read_locked();
+                        if (outcome == Outcome::kQueued) {
+                            this->stage = Node::Stage::kQueued;
+                            state->link(this);
+                        }
+                    }
+                }
+                if (outcome != Outcome::kQueued) {
+                    stop_callback_.reset();
+                }
+            }
         }
         switch (outcome) {
         case Outcome::kValue:
@@ -314,8 +378,7 @@ template <watch_value T> class Sender {
         if (!state_) {
             return std::nullopt;
         }
-        std::lock_guard lock(state_->mutex);
-        return state_->current;
+        return state_->borrow();
     }
 
     bool is_closed() const {
@@ -375,8 +438,7 @@ template <watch_value T> class Receiver {
         if (!state_) {
             return std::nullopt;
         }
-        std::lock_guard lock(state_->mutex);
-        return state_->current;
+        return state_->borrow();
     }
 
     bool has_changed() const {

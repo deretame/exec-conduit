@@ -18,8 +18,9 @@ endif()
 
 vcpkg_check_features(OUT_FEATURE_OPTIONS FEATURE_OPTIONS
     FEATURES
-        "std-execution" EXEC_CONDUIT_USE_STD_EXECUTION
-        "bridge"        EXEC_CONDUIT_ENABLE_BRIDGE
+        "std-execution"   EXEC_CONDUIT_USE_STD_EXECUTION
+        "bridge"          EXEC_CONDUIT_ENABLE_BRIDGE
+        "concurrentqueue" EXEC_CONDUIT_ENABLE_CONCURRENTQUEUE
 )
 
 vcpkg_cmake_configure(

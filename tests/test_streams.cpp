@@ -16,12 +16,13 @@ namespace ex = exec_conduit::exec;
 
 namespace {
 
-template <typename T> std::optional<T> run_task(ex::task<T> t) {
-    auto res = ex::sync_wait(std::move(t));
+template <ex::sender S> auto run_task(S &&s) {
+    auto res = ex::sync_wait(std::forward<S>(s));
+    using Value = std::decay_t<decltype(std::get<0>(*res))>;
     if (!res) {
-        return std::nullopt;
+        return std::optional<Value>{};
     }
-    return std::get<0>(std::move(*res));
+    return std::optional<Value>{std::get<0>(std::move(*res))};
 }
 
 } // namespace
@@ -187,4 +188,18 @@ TEST_CASE("StreamMap multiplexes named streams", "[stream][any_sender]") {
     REQUIRE(sorted[0] == std::pair<std::string, int>{"a", 1});
     REQUIRE(sorted[1] == std::pair<std::string, int>{"a", 2});
     REQUIRE(sorted[2] == std::pair<std::string, int>{"b", 10});
+}
+
+TEST_CASE("stream pure-sender async_for_each and co_await interop", "[stream]") {
+    int sum = 0;
+    ex::sync_wait(
+        ec::from_vector(std::vector<int>{1, 2, 3, 4})
+        | ec::async_for_each([&sum](int v) { sum += v; }));
+    REQUIRE(sum == 10);
+
+    auto via_coro = ex::sync_wait([]() -> ex::task<std::size_t> {
+        co_return co_await ec::count(ec::from_vector(std::vector<int>{5, 6, 7}));
+    }());
+    REQUIRE(via_coro.has_value());
+    REQUIRE(std::get<0>(*via_coro) == 3u);
 }

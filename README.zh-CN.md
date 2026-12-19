@@ -7,14 +7,14 @@
 ## 模块一览
 
 - **通道**（`exec_conduit/channels/`）：侵入式等待节点（挂起零堆分配），支持完整的 `stop_token` 取消语义。
-  - `oneshot` — 单值通道（`send`、`send_error`、`close`、`receiver_detached`）。
-  - `mpsc` — 无界、有界（背压）与会合（`capacity == 0`）通道。
-  - `broadcast` — 多生产者多消费者环形缓冲通道，每个 receiver 独立游标，支持 `broadcast_lagged` 落后感知。
-  - `watch` — 单生产者多消费者最新值通道，带版本号与 `mark_changed()`。
+  - `oneshot` — 无锁原子状态机 + 侵入式引用计数单值通道（`send`、`send_error`、`close`、`receiver_detached`）。
+  - `mpsc` — 无界（严格全局 FIFO）、有界（连续环形缓冲 + 背压）、会合（`capacity == 0`）、`try_recv_batch` 批量 drain，以及可选的 `lockfree_unbounded`（feature `concurrentqueue`，基于 `moodycamel::ConcurrentQueue`，单生产者内部 FIFO，多核 8P1C 实测 > 400 M/s）。
+  - `broadcast` — 多生产者多消费者连续环形缓冲通道，每个 receiver 独立游标、零堆分配侵入式唤醒，支持 `broadcast_lagged` 落后感知。
+  - `watch` — 单生产者多消费者最新值通道，带版本号、`mark_changed()`、零堆分配侵入式唤醒，以及对小标量类型的无锁 `borrow()` 快路径。
 - **异步流**（`exec_conduit/stream/async_stream.hpp`）：基于 `operator|` 静态组合的 sender 原生流管道。
   - 源：`empty`、`once`、`from_vector`、`interval_on`。
   - 算子：`async_map`、`async_filter`、`async_take`、`async_take_while`、`async_skip`、`async_skip_while`、`async_scan`、`async_flat_map`、`async_zip`、`merge`、`async_merge`（`stdexec` 后端）。
-  - 消费者：`async_for_each`、`async_fold`、`collect`、`count`、`first`、`subscribe`（受 `EXEC_CONDUIT_HAS_TASK` / `EXEC_CONDUIT_HAS_ASYNC_SCOPE` 控制）。
+  - 消费者：`async_for_each`、`async_fold`、`collect`、`count`、`first`（纯栈安全 trampoline sender，零协程帧，不依赖 `task`）；`subscribe`（受 `EXEC_CONDUIT_HAS_TASK && EXEC_CONDUIT_HAS_ASYNC_SCOPE` 控制）。
   - 类型擦除与扇入：`AnyAsyncStream`（内部使用自家 `exec_conduit::AnySender`）、`StreamMap`。
 - **通用工具**（`exec_conduit/utils/`）：
   - `AnySender<T, SenderSbo, OpSbo>` — 仅可移动的类型擦除 sender，可配置内联 SBO（**不依赖 Boost**）。
@@ -192,6 +192,7 @@ auto res = exec_conduit::exec::sync_wait(std::move(erased));
 | --- | --- | --- |
 | `EXEC_CONDUIT_USE_STD_EXECUTION` | `OFF` | 使用 C++26 `<execution>` + `<stop_token>` 替代 `stdexec` |
 | `EXEC_CONDUIT_ENABLE_BRIDGE` | `ON` | 启用回调桥接头文件（依赖 `Boost::smart_ptr`） |
+| `EXEC_CONDUIT_ENABLE_CONCURRENTQUEUE` | `OFF` | 启用 `mpsc::lockfree_unbounded`（依赖 `unofficial::concurrentqueue`） |
 | `EXEC_CONDUIT_BUILD_TESTS` | `ON`（顶层工程时） | 构建 Catch2 单元测试 |
 | `EXEC_CONDUIT_BUILD_EXAMPLES` | `OFF` | 构建 `examples/quickstart.cpp` |
 
@@ -213,6 +214,10 @@ target_link_libraries(my_app PRIVATE exec_conduit::exec_conduit)
 ```
 
 - 默认 features：`stdexec`、`bridge`。
+- 启用高吞吐无锁 `mpsc::lockfree_unbounded`（单生产者内部 FIFO）：
+  ```json
+  { "name": "exec-conduit", "features": ["concurrentqueue"] }
+  ```
 - 只要通道 + 流 + `AnySender`（不引入 Boost）：
   ```json
   { "name": "exec-conduit", "default-features": false, "features": ["stdexec"] }

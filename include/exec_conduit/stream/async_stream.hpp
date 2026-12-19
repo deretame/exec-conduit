@@ -1375,19 +1375,229 @@ inline constexpr AsyncMergeFn merge_concurrent{};
 
 #endif // EXEC_CONDUIT_HAS_TASK && EXEC_CONDUIT_HAS_ASYNC_SCOPE
 
-#if EXEC_CONDUIT_HAS_TASK
-
 // ---------------------------------------------------------------------------
-// Consumers (each returns a task sender)
+// Terminal consumers (pure P2300 trampoline senders — no coroutine frame)
 // ---------------------------------------------------------------------------
 
 namespace detail {
 
-template <async_stream S, class F> exec::task<void> for_each_task(S stream, F func) {
-    while (auto item = co_await next(stream)) {
-        std::invoke(func, std::move(*item));
+template <async_stream Stream, class Acc, class Step> struct FoldSender {
+    using sender_concept = exec::sender_tag;
+    using completion_signatures =
+        exec::completion_signatures<exec::set_value_t(Acc), exec::set_error_t(std::exception_ptr),
+                                    exec::set_stopped_t()>;
+
+    Stream stream_;
+    Acc init_;
+    Step step_;
+
+    template <exec::receiver Rcvr> struct OpState {
+        using operation_state_concept = exec::operation_state_tag;
+        using Value = stream_value_t<Stream>;
+        using UpSender = decltype(next(std::declval<Stream &>()));
+        using StopToken = exec::stop_token_of_t<exec::env_of_t<Rcvr>>;
+
+        struct Inner {
+            // Intentionally unqualified so erased senders invoking as lvalue compile.
+            using receiver_concept = exec::receiver_tag;
+            OpState *self_;
+            StopToken token_;
+
+            ForwardStopEnv<Rcvr> get_env() const noexcept { return ForwardStopEnv<Rcvr>{token_}; }
+
+            void set_value(std::optional<Value> item) noexcept {
+                // Save locals before inner_op_.reset() destroys `*this`.
+                OpState *self = self_;
+                StopToken token = token_;
+                if (!item) {
+                    self->inner_op_.reset();
+                    exec::set_value(std::move(self->receiver_), std::move(self->acc_));
+                    return;
+                }
+                try {
+                    self->step_(self->acc_, std::move(*item));
+                } catch (...) {
+                    self->inner_op_.reset();
+                    exec::set_error(std::move(self->receiver_), std::current_exception());
+                    return;
+                }
+                self->inner_op_.reset();
+                if (token.stop_requested()) {
+                    exec::set_stopped(std::move(self->receiver_));
+                    return;
+                }
+                if (self->in_frame_) {
+                    self->repeat_ = true;
+                } else {
+                    self->pull(token);
+                }
+            }
+
+            void set_error(std::exception_ptr error) noexcept {
+                OpState *self = self_;
+                exec::set_error(std::move(self->receiver_), std::move(error));
+            }
+
+            void set_stopped() noexcept {
+                OpState *self = self_;
+                exec::set_stopped(std::move(self->receiver_));
+            }
+        };
+
+        Stream stream_;
+        Acc acc_;
+        Step step_;
+        Rcvr receiver_;
+        OpSlot<exec::connect_result_t<UpSender, Inner>> inner_op_;
+        bool in_frame_{false};
+        bool repeat_{false};
+
+        void pull(StopToken token) noexcept {
+            do {
+                repeat_ = false;
+                inner_op_.emplace(next(stream_), Inner{this, token});
+                in_frame_ = true;
+                exec::start(*inner_op_);
+                in_frame_ = false;
+            } while (repeat_);
+        }
+
+        void start() noexcept {
+            auto token = exec::get_stop_token(exec::get_env(receiver_));
+            if (token.stop_requested()) {
+                exec::set_stopped(std::move(receiver_));
+                return;
+            }
+            pull(token);
+        }
+    };
+
+    template <exec::receiver Rcvr> OpState<Rcvr> connect(Rcvr receiver) && {
+        return OpState<Rcvr>{std::move(stream_), std::move(init_), std::move(step_),
+                             std::move(receiver)};
     }
-}
+};
+
+template <async_stream Stream, class F> struct ForEachSender {
+    using sender_concept = exec::sender_tag;
+    using completion_signatures =
+        exec::completion_signatures<exec::set_value_t(), exec::set_error_t(std::exception_ptr),
+                                    exec::set_stopped_t()>;
+
+    Stream stream_;
+    F func_;
+
+    template <exec::receiver Rcvr> struct OpState {
+        using operation_state_concept = exec::operation_state_tag;
+        using Value = stream_value_t<Stream>;
+        using UpSender = decltype(next(std::declval<Stream &>()));
+        using StopToken = exec::stop_token_of_t<exec::env_of_t<Rcvr>>;
+
+        struct Inner {
+            using receiver_concept = exec::receiver_tag;
+            OpState *self_;
+            StopToken token_;
+
+            ForwardStopEnv<Rcvr> get_env() const noexcept { return ForwardStopEnv<Rcvr>{token_}; }
+
+            void set_value(std::optional<Value> item) noexcept {
+                OpState *self = self_;
+                StopToken token = token_;
+                if (!item) {
+                    self->inner_op_.reset();
+                    exec::set_value(std::move(self->receiver_));
+                    return;
+                }
+                try {
+                    std::invoke(self->func_, std::move(*item));
+                } catch (...) {
+                    self->inner_op_.reset();
+                    exec::set_error(std::move(self->receiver_), std::current_exception());
+                    return;
+                }
+                self->inner_op_.reset();
+                if (token.stop_requested()) {
+                    exec::set_stopped(std::move(self->receiver_));
+                    return;
+                }
+                if (self->in_frame_) {
+                    self->repeat_ = true;
+                } else {
+                    self->pull(token);
+                }
+            }
+
+            void set_error(std::exception_ptr error) noexcept {
+                OpState *self = self_;
+                exec::set_error(std::move(self->receiver_), std::move(error));
+            }
+
+            void set_stopped() noexcept {
+                OpState *self = self_;
+                exec::set_stopped(std::move(self->receiver_));
+            }
+        };
+
+        Stream stream_;
+        F func_;
+        Rcvr receiver_;
+        OpSlot<exec::connect_result_t<UpSender, Inner>> inner_op_;
+        bool in_frame_{false};
+        bool repeat_{false};
+
+        void pull(StopToken token) noexcept {
+            do {
+                repeat_ = false;
+                inner_op_.emplace(next(stream_), Inner{this, token});
+                in_frame_ = true;
+                exec::start(*inner_op_);
+                in_frame_ = false;
+            } while (repeat_);
+        }
+
+        void start() noexcept {
+            auto token = exec::get_stop_token(exec::get_env(receiver_));
+            if (token.stop_requested()) {
+                exec::set_stopped(std::move(receiver_));
+                return;
+            }
+            pull(token);
+        }
+    };
+
+    template <exec::receiver Rcvr> OpState<Rcvr> connect(Rcvr receiver) && {
+        return OpState<Rcvr>{std::move(stream_), std::move(func_), std::move(receiver)};
+    }
+};
+
+template <async_stream Stream> struct FirstSender {
+    using Value = stream_value_t<Stream>;
+    using sender_concept = exec::sender_tag;
+    using completion_signatures =
+        exec::completion_signatures<exec::set_value_t(std::optional<Value>),
+                                    exec::set_error_t(std::exception_ptr),
+                                    exec::set_stopped_t()>;
+
+    Stream stream_;
+
+    template <exec::receiver Rcvr> struct OpState {
+        using operation_state_concept = exec::operation_state_tag;
+        using UpSender = decltype(next(std::declval<Stream &>()));
+
+        Stream stream_;
+        Rcvr receiver_;
+        OpSlot<exec::connect_result_t<UpSender, Rcvr>> inner_op_;
+
+        void start() noexcept {
+            inner_op_.emplace(next(stream_), std::move(receiver_));
+            exec::start(*inner_op_);
+        }
+    };
+
+    template <exec::receiver Rcvr> OpState<Rcvr> connect(Rcvr receiver) && {
+        return OpState<Rcvr>{std::move(stream_), std::move(receiver)};
+    }
+};
 
 } // namespace detail
 
@@ -1395,7 +1605,8 @@ template <class F> struct ForEachAdaptor {
     using stream_adaptor_tag = void;
     F func_;
     template <async_stream S> auto operator()(S &&stream) && {
-        return detail::for_each_task(std::forward<S>(stream), std::move(func_));
+        return detail::ForEachSender<std::remove_cvref_t<S>, F>{std::forward<S>(stream),
+                                                                std::move(func_)};
     }
 };
 
@@ -1404,43 +1615,48 @@ struct AsyncForEachFn {
         return ForEachAdaptor<std::decay_t<F>>{std::forward<F>(func)};
     }
     template <async_stream S, class F> auto operator()(S &&stream, F &&func) const {
-        return detail::for_each_task(std::forward<S>(stream), std::forward<F>(func));
+        return detail::ForEachSender<std::remove_cvref_t<S>, std::decay_t<F>>{
+            std::forward<S>(stream), std::forward<F>(func)};
     }
 };
 
 inline constexpr AsyncForEachFn async_for_each{};
 
-template <async_stream S, class Acc, class F>
-exec::task<Acc> async_fold(S stream, Acc init, F func) {
-    Acc acc = std::move(init);
-    while (auto item = co_await next(stream)) {
-        acc = std::invoke(func, std::move(acc), std::move(*item));
-    }
-    co_return acc;
+template <async_stream S, class Acc, class F> auto async_fold(S stream, Acc init, F func) {
+    using Value = stream_value_t<S>;
+    struct Step {
+        std::decay_t<F> func;
+        void operator()(Acc &acc, Value &&item) {
+            acc = std::invoke(func, std::move(acc), std::move(item));
+        }
+    };
+    return detail::FoldSender<S, Acc, Step>{std::move(stream), std::move(init),
+                                            Step{std::move(func)}};
 }
 
-template <async_stream S> exec::task<std::vector<stream_value_t<S>>> collect(S stream) {
-    std::vector<stream_value_t<S>> out;
-    while (auto item = co_await next(stream)) {
-        out.push_back(std::move(*item));
-    }
-    co_return out;
+template <async_stream S> auto collect(S stream) {
+    using Value = stream_value_t<S>;
+    struct Step {
+        void operator()(std::vector<Value> &out, Value &&item) const {
+            out.push_back(std::move(item));
+        }
+    };
+    return detail::FoldSender<S, std::vector<Value>, Step>{std::move(stream), {}, Step{}};
 }
 
-template <async_stream S> exec::task<std::size_t> count(S stream) {
-    std::size_t total = 0;
-    while (auto item = co_await next(stream)) {
-        (void)item;
-        ++total;
-    }
-    co_return total;
+template <async_stream S> auto count(S stream) {
+    using Value = stream_value_t<S>;
+    struct Step {
+        void operator()(std::size_t &total, Value &&) const noexcept { ++total; }
+    };
+    return detail::FoldSender<S, std::size_t, Step>{std::move(stream), 0, Step{}};
 }
 
-template <async_stream S> exec::task<std::optional<stream_value_t<S>>> first(S stream) {
-    co_return co_await next(stream);
+template <async_stream S> auto first(S stream) {
+    return detail::FirstSender<S>{std::move(stream)};
 }
 
-#if EXEC_CONDUIT_HAS_ASYNC_SCOPE
+#if EXEC_CONDUIT_HAS_TASK && EXEC_CONDUIT_HAS_ASYNC_SCOPE
 
 // ---------------------------------------------------------------------------
 // subscribe (push-based consumption)
@@ -1582,8 +1798,7 @@ template <async_stream S, class OnNext> auto subscribe(S &&stream, OnNext &&on_n
                      detail::SubscribeNoop{}, detail::StoreForJoin{});
 }
 
-#endif // EXEC_CONDUIT_HAS_ASYNC_SCOPE
-#endif // EXEC_CONDUIT_HAS_TASK
+#endif // EXEC_CONDUIT_HAS_TASK && EXEC_CONDUIT_HAS_ASYNC_SCOPE
 
 // ---------------------------------------------------------------------------
 // 类型擦除流（编译防火墙 / 异构存储）

@@ -1,9 +1,11 @@
 #pragma once
 
 #include <exec_conduit/channel_concepts.hpp>
+#include <exec_conduit/channels/detail/ring_buffer.hpp>
 #include <exec_conduit/exec_compat.hpp>
 
 #include <atomic>
+#include <concepts>
 #include <cstddef>
 #include <deque>
 #include <exception>
@@ -54,12 +56,14 @@ template <channel_value T> struct State {
         virtual void complete_closed() noexcept = 0;
     };
 
-    // Buffered values. Unbounded grows freely; bounded holds up to `capacity`
-    // items (`capacity == 0` is rendezvous: direct handoff only).
+    // Buffered values. Unbounded uses std::deque to avoid copying large buffers
+    // on growth; bounded uses a fixed-capacity contiguous RingBuffer (no
+    // allocation at all for rendezvous capacity == 0).
     std::deque<T> buffer;
+    detail::RingBuffer<T> ring;
     std::size_t capacity{kUnbounded};
     bool bounded_mode{false};
-    // Guards `buffer`, `recv_slot`, `closed`, and the intrusive sender wait list.
+    // Guards buffer/ring, `recv_slot`, `closed`, and the intrusive sender wait list.
     // Never held while invoking completion callbacks.
     mutable std::mutex mutex;
     RecvNode *recv_slot = nullptr;
@@ -69,7 +73,26 @@ template <channel_value T> struct State {
     std::atomic<bool> closed{false};
 
     State() = default;
-    explicit State(std::size_t cap) : capacity(cap), bounded_mode(true) {}
+    explicit State(std::size_t cap) : ring(cap), capacity(cap), bounded_mode(true) {}
+
+    // Helper accessors (caller must hold mutex).
+    bool has_buffered() const noexcept { return bounded_mode ? !ring.empty() : !buffer.empty(); }
+    std::size_t buffered_size() const noexcept { return bounded_mode ? ring.size() : buffer.size(); }
+    void push_buffered(T value) {
+        if (bounded_mode) {
+            ring.push_back(std::move(value));
+        } else {
+            buffer.push_back(std::move(value));
+        }
+    }
+    T pop_buffered() {
+        if (bounded_mode) {
+            return ring.pop_front();
+        }
+        T out = std::move(buffer.front());
+        buffer.pop_front();
+        return out;
+    }
 
     void queue_send(SendNode *node) {
         node->prev = wait_tail;
@@ -110,8 +133,8 @@ template <channel_value T> struct State {
                 slot = recv_slot;
                 recv_slot = nullptr;
                 slot->store(std::move(value));
-            } else if (!bounded_mode || buffer.size() < capacity) {
-                buffer.push_back(std::move(value));
+            } else if (!bounded_mode || ring.size() < capacity) {
+                push_buffered(std::move(value));
             } else {
                 return false;
             }
@@ -159,24 +182,73 @@ template <channel_value T> struct State {
         SendNode *claimed = nullptr;
         {
             std::lock_guard lock(mutex);
-            if (!buffer.empty()) {
-                out = std::move(buffer.front());
-                buffer.pop_front();
+            if (has_buffered()) {
+                out.emplace(pop_buffered());
                 if (bounded_mode && wait_head != nullptr) {
                     claimed = wait_head;
                     unlink_send(claimed);
-                    buffer.push_back(claimed->take_value());
+                    ring.push_back(claimed->take_value());
                 }
             } else if (bounded_mode && wait_head != nullptr) {
                 claimed = wait_head;
                 unlink_send(claimed);
-                out = claimed->take_value();
+                out.emplace(claimed->take_value());
             }
         }
         if (claimed != nullptr) {
             claimed->complete(true);
         }
         return out;
+    }
+
+    template <typename OutIt>
+    std::size_t try_recv_batch(OutIt out, std::size_t max_items) {
+        if (max_items == 0) {
+            return 0;
+        }
+        std::size_t count = 0;
+        SendNode *claimed_head = nullptr;
+        SendNode *claimed_tail = nullptr;
+        auto push_claimed = [&](SendNode *node) {
+            node->prev = nullptr;
+            node->next = nullptr;
+            if (claimed_tail != nullptr) {
+                claimed_tail->next = node;
+            } else {
+                claimed_head = node;
+            }
+            claimed_tail = node;
+        };
+        {
+            std::lock_guard lock(mutex);
+            while (count < max_items) {
+                if (has_buffered()) {
+                    *out++ = pop_buffered();
+                    ++count;
+                    if (bounded_mode && wait_head != nullptr) {
+                        auto *node = wait_head;
+                        unlink_send(node);
+                        ring.push_back(node->take_value());
+                        push_claimed(node);
+                    }
+                } else if (bounded_mode && wait_head != nullptr) {
+                    auto *node = wait_head;
+                    unlink_send(node);
+                    *out++ = node->take_value();
+                    ++count;
+                    push_claimed(node);
+                } else {
+                    break;
+                }
+            }
+        }
+        while (claimed_head != nullptr) {
+            auto *node = claimed_head;
+            claimed_head = claimed_head->next;
+            node->next = nullptr;
+            node->complete(true);
+        }
+        return count;
     }
 
     bool is_closed() const { return closed.load(std::memory_order_acquire); }
@@ -230,33 +302,62 @@ template <channel_value T, exec::receiver Rcvr> class SendOpState : public State
             exec::set_value(std::move(receiver_), false);
             return;
         }
-        stop_callback_.emplace(exec::get_stop_token(exec::get_env(receiver_)), StopFn{this});
+        auto token = exec::get_stop_token(exec::get_env(receiver_));
+        if (token.stop_requested()) {
+            exec::set_stopped(std::move(receiver_));
+            return;
+        }
         typename State<T>::RecvNode *direct = nullptr;
         enum class Outcome : unsigned char { kClosed, kDirect, kAccepted, kQueued, kStopped };
-        Outcome outcome;
+        Outcome outcome = Outcome::kQueued;
+        // Fast path: complete without registering stop_callback_ when we don't need to park.
         {
             std::lock_guard lock(state->mutex);
-            if (stop_requested_) {
-                outcome = Outcome::kStopped;
-            } else if (state->closed.load(std::memory_order_relaxed)) {
+            if (state->closed.load(std::memory_order_relaxed)) {
                 outcome = Outcome::kClosed;
             } else if (state->recv_slot != nullptr) {
                 direct = state->recv_slot;
                 state->recv_slot = nullptr;
                 direct->store(std::move(*value_));
                 outcome = Outcome::kDirect;
-            } else if (!state->bounded_mode || state->buffer.size() < state->capacity) {
-                state->buffer.push_back(std::move(*value_));
+            } else if (!state->bounded_mode || state->ring.size() < state->capacity) {
+                state->push_buffered(std::move(*value_));
                 value_.reset();
                 outcome = Outcome::kAccepted;
-            } else {
+            } else if constexpr (std::same_as<StopToken, exec::never_stop_token>) {
                 this->stage = Node::Stage::kQueued;
                 state->queue_send(this);
                 outcome = Outcome::kQueued;
             }
         }
-        if (outcome != Outcome::kQueued) {
-            stop_callback_.reset();
+        if (outcome == Outcome::kQueued) {
+            if constexpr (!std::same_as<StopToken, exec::never_stop_token>) {
+                stop_callback_.emplace(token, StopFn{this});
+                {
+                    std::lock_guard lock(state->mutex);
+                    if (stop_requested_) {
+                        outcome = Outcome::kStopped;
+                    } else if (state->closed.load(std::memory_order_relaxed)) {
+                        outcome = Outcome::kClosed;
+                    } else if (state->recv_slot != nullptr) {
+                        direct = state->recv_slot;
+                        state->recv_slot = nullptr;
+                        direct->store(std::move(*value_));
+                        outcome = Outcome::kDirect;
+                    } else if (!state->bounded_mode || state->ring.size() < state->capacity) {
+                        state->push_buffered(std::move(*value_));
+                        value_.reset();
+                        outcome = Outcome::kAccepted;
+                    } else {
+                        this->stage = Node::Stage::kQueued;
+                        state->queue_send(this);
+                        outcome = Outcome::kQueued;
+                    }
+                }
+                if (outcome != Outcome::kQueued) {
+                    stop_callback_.reset();
+                }
+            }
         }
         switch (outcome) {
         case Outcome::kClosed:
@@ -376,47 +477,72 @@ template <channel_value T, exec::receiver Rcvr> class RecvOpState : public State
             exec::set_value(std::move(receiver_), std::optional<T>());
             return;
         }
-        stop_callback_.emplace(exec::get_stop_token(exec::get_env(receiver_)), StopFn{this});
+        auto token = exec::get_stop_token(exec::get_env(receiver_));
+        if (token.stop_requested()) {
+            exec::set_stopped(std::move(receiver_));
+            return;
+        }
         std::optional<T> out;
         typename State<T>::SendNode *claimed = nullptr;
         enum class Outcome : unsigned char { kValue, kClosed, kViolation, kQueued, kStopped };
-        Outcome outcome;
-        {
-            std::lock_guard lock(state->mutex);
-            if (stop_requested_) {
-                outcome = Outcome::kStopped;
-            } else {
-                if (!state->buffer.empty()) {
-                    out = std::move(state->buffer.front());
-                    state->buffer.pop_front();
-                    if (state->bounded_mode && state->wait_head != nullptr) {
-                        claimed = state->wait_head;
-                        state->unlink_send(claimed);
-                        state->buffer.push_back(claimed->take_value());
-                    }
-                } else if (state->bounded_mode && state->wait_head != nullptr) {
+        Outcome outcome = Outcome::kQueued;
+        auto try_take_locked = [&]() -> Outcome {
+            if (state->has_buffered()) {
+                out.emplace(state->pop_buffered());
+                if (state->bounded_mode && state->wait_head != nullptr) {
                     claimed = state->wait_head;
                     state->unlink_send(claimed);
-                    out = claimed->take_value();
+                    state->ring.push_back(claimed->take_value());
                 }
-                if (out) {
-                    outcome = Outcome::kValue;
-                } else if (state->closed.load(std::memory_order_relaxed)) {
-                    outcome = Outcome::kClosed;
-                } else if (state->recv_slot != nullptr) {
-                    outcome = Outcome::kViolation;
-                } else {
+                return Outcome::kValue;
+            }
+            if (state->bounded_mode && state->wait_head != nullptr) {
+                claimed = state->wait_head;
+                state->unlink_send(claimed);
+                out.emplace(claimed->take_value());
+                return Outcome::kValue;
+            }
+            if (state->closed.load(std::memory_order_relaxed)) {
+                return Outcome::kClosed;
+            }
+            if (state->recv_slot != nullptr) {
+                return Outcome::kViolation;
+            }
+            return Outcome::kQueued;
+        };
+        // Fast path: avoid stop_callback_ register/unregister when data or close is ready.
+        {
+            std::lock_guard lock(state->mutex);
+            outcome = try_take_locked();
+            if constexpr (std::same_as<StopToken, exec::never_stop_token>) {
+                if (outcome == Outcome::kQueued) {
                     this->stage = Node::Stage::kQueued;
                     state->recv_slot = this;
-                    outcome = Outcome::kQueued;
+                }
+            }
+        }
+        if (outcome == Outcome::kQueued) {
+            if constexpr (!std::same_as<StopToken, exec::never_stop_token>) {
+                stop_callback_.emplace(token, StopFn{this});
+                {
+                    std::lock_guard lock(state->mutex);
+                    if (stop_requested_) {
+                        outcome = Outcome::kStopped;
+                    } else {
+                        outcome = try_take_locked();
+                        if (outcome == Outcome::kQueued) {
+                            this->stage = Node::Stage::kQueued;
+                            state->recv_slot = this;
+                        }
+                    }
+                }
+                if (outcome != Outcome::kQueued) {
+                    stop_callback_.reset();
                 }
             }
         }
         if (claimed != nullptr) {
             claimed->complete(true);
-        }
-        if (outcome != Outcome::kQueued) {
-            stop_callback_.reset();
         }
         switch (outcome) {
         case Outcome::kValue:
@@ -612,8 +738,8 @@ template <channel_value T> class BoundedSender {
             return 0;
         }
         std::lock_guard lock(state_->mutex);
-        return state_->buffer.size() >= state_->capacity ? 0
-                                                         : state_->capacity - state_->buffer.size();
+        return state_->ring.size() >= state_->capacity ? 0
+                                                       : state_->capacity - state_->ring.size();
     }
 
   private:
@@ -664,6 +790,16 @@ template <channel_value T> class Receiver {
             return std::nullopt;
         }
         return state_->try_recv();
+    }
+
+    // Drains up to `max_items` ready items under a single mutex acquisition and
+    // wakes any unblocked bounded senders outside the lock without heap allocation.
+    template <typename OutIt>
+    std::size_t try_recv_batch(OutIt out, std::size_t max_items = kUnbounded) {
+        if (!state_) {
+            return 0;
+        }
+        return state_->try_recv_batch(out, max_items);
     }
 
     bool is_closed() const { return state_ ? state_->is_closed() : true; }

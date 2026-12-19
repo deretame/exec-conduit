@@ -1,20 +1,19 @@
 #pragma once
 
 #include <exec_conduit/channel_concepts.hpp>
+#include <exec_conduit/channels/detail/ring_buffer.hpp>
 #include <exec_conduit/exec_compat.hpp>
 
 #include <atomic>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <exception>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <utility>
-#include <vector>
 
 // Sender-native multi-producer, multi-consumer broadcast channel (tokio::broadcast style).
 // Each receiver observes every value via its own cursor; Receiver::next() returns a
@@ -63,7 +62,7 @@ template <broadcast_value T> struct State {
     };
 
     mutable std::mutex mutex;
-    std::deque<T> buffer;
+    detail::RingBuffer<T> buffer;
     std::size_t capacity = 0;
     std::uint64_t base_seq = 0;
     std::uint64_t next_seq() const { return base_seq + buffer.size(); }
@@ -73,7 +72,7 @@ template <broadcast_value T> struct State {
     std::atomic<int> receivers{0};
     std::atomic<bool> closed{false};
 
-    explicit State(std::size_t cap) : capacity(cap) {}
+    explicit State(std::size_t cap) : buffer(cap), capacity(cap) {}
 
     void link(RecvNode *node) {
         node->prev = park_tail;
@@ -126,34 +125,36 @@ template <broadcast_value T> struct State {
         if (closed.load(std::memory_order_acquire)) {
             return false;
         }
-        std::vector<RecvNode *> woken;
+        RecvNode *pending = nullptr;
         {
             std::lock_guard lock(mutex);
             if (closed.load(std::memory_order_relaxed) ||
                 receivers.load(std::memory_order_relaxed) == 0) {
                 return false;
             }
-            buffer.push_back(std::move(value));
-            while (buffer.size() > capacity) {
-                buffer.pop_front();
+            if (buffer.size() == capacity) {
+                (void)buffer.pop_front();
                 ++base_seq;
             }
-            for (auto *node = park_head; node != nullptr;) {
-                auto *next = node->next;
-                unlink(node);
+            buffer.push_back(std::move(value));
+            // Detach the entire wait list without heap allocation.
+            pending = park_head;
+            park_head = park_tail = nullptr;
+            for (auto *node = pending; node != nullptr; node = node->next) {
                 resolve(node);
-                woken.push_back(node);
-                node = next;
             }
         }
-        for (auto *node : woken) {
+        while (pending != nullptr) {
+            auto *node = pending;
+            pending = pending->next;
+            node->prev = node->next = nullptr;
             node->complete();
         }
         return true;
     }
 
     void close() {
-        std::vector<RecvNode *> woken;
+        RecvNode *pending = nullptr;
         {
             std::lock_guard lock(mutex);
             bool expected = false;
@@ -161,16 +162,17 @@ template <broadcast_value T> struct State {
                                                 std::memory_order_relaxed)) {
                 return;
             }
-            for (auto *node = park_head; node != nullptr;) {
-                auto *next = node->next;
-                unlink(node);
+            pending = park_head;
+            park_head = park_tail = nullptr;
+            for (auto *node = pending; node != nullptr; node = node->next) {
                 node->stage = RecvNode::Stage::kDone;
                 node->outcome = RecvNode::Outcome::kClosed;
-                woken.push_back(node);
-                node = next;
             }
         }
-        for (auto *node : woken) {
+        while (pending != nullptr) {
+            auto *node = pending;
+            pending = pending->next;
+            node->prev = node->next = nullptr;
             node->complete();
         }
     }
@@ -236,7 +238,11 @@ template <broadcast_value T, exec::receiver Rcvr> class RecvOpState : public Sta
             exec::set_value(std::move(receiver_), std::optional<T>());
             return;
         }
-        stop_callback_.emplace(exec::get_stop_token(exec::get_env(receiver_)), StopFn{this});
+        auto token = exec::get_stop_token(exec::get_env(receiver_));
+        if (token.stop_requested()) {
+            exec::set_stopped(std::move(receiver_));
+            return;
+        }
         enum class Outcome : unsigned char {
             kValue,
             kLagged,
@@ -248,41 +254,60 @@ template <broadcast_value T, exec::receiver Rcvr> class RecvOpState : public Sta
         Outcome outcome = Outcome::kQueued;
         std::optional<T> out;
         std::size_t lagged = 0;
-        {
-            std::lock_guard lock(state->mutex);
+        auto try_pull_locked = [&]() -> Outcome {
             this->pos = *cursor_;
-            if (stop_requested_) {
-                outcome = Outcome::kStopped;
-            } else if (this->pos < state->base_seq) {
+            if (this->pos < state->base_seq) {
                 lagged = static_cast<std::size_t>(state->base_seq - this->pos);
                 this->pos = state->base_seq;
                 *cursor_ = this->pos;
-                outcome = Outcome::kLagged;
-            } else if (this->pos < state->next_seq()) {
+                return Outcome::kLagged;
+            }
+            if (this->pos < state->next_seq()) {
                 out = state->buffer[static_cast<std::size_t>(this->pos - state->base_seq)];
                 ++this->pos;
                 *cursor_ = this->pos;
-                outcome = Outcome::kValue;
-            } else if (state->closed.load(std::memory_order_relaxed)) {
-                outcome = Outcome::kClosed;
-            } else {
-                bool duplicate = false;
-                for (auto *node = state->park_head; node != nullptr; node = node->next) {
-                    if (node != this && node->cursor != nullptr && node->cursor == this->cursor) {
-                        duplicate = true;
-                        break;
-                    }
+                return Outcome::kValue;
+            }
+            if (state->closed.load(std::memory_order_relaxed)) {
+                return Outcome::kClosed;
+            }
+            for (auto *node = state->park_head; node != nullptr; node = node->next) {
+                if (node != this && node->cursor != nullptr && node->cursor == this->cursor) {
+                    return Outcome::kViolation;
                 }
-                if (duplicate) {
-                    outcome = Outcome::kViolation;
-                } else {
+            }
+            return Outcome::kQueued;
+        };
+        // Fast path: avoid stop_callback_ register/unregister when ready.
+        {
+            std::lock_guard lock(state->mutex);
+            outcome = try_pull_locked();
+            if constexpr (std::same_as<StopToken, exec::never_stop_token>) {
+                if (outcome == Outcome::kQueued) {
                     this->stage = Node::Stage::kQueued;
                     state->link(this);
                 }
             }
         }
-        if (outcome != Outcome::kQueued) {
-            stop_callback_.reset();
+        if (outcome == Outcome::kQueued) {
+            if constexpr (!std::same_as<StopToken, exec::never_stop_token>) {
+                stop_callback_.emplace(token, StopFn{this});
+                {
+                    std::lock_guard lock(state->mutex);
+                    if (stop_requested_) {
+                        outcome = Outcome::kStopped;
+                    } else {
+                        outcome = try_pull_locked();
+                        if (outcome == Outcome::kQueued) {
+                            this->stage = Node::Stage::kQueued;
+                            state->link(this);
+                        }
+                    }
+                }
+                if (outcome != Outcome::kQueued) {
+                    stop_callback_.reset();
+                }
+            }
         }
         switch (outcome) {
         case Outcome::kValue:
