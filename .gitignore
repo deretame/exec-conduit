@@ -9,3 +9,5 @@ compile_commands.json
 *.suo
 *.pdb
 *.ilk
+__pycache__/
+*.pyc
