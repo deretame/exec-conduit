@@ -2,7 +2,17 @@
 
 English | [中文](README.zh-CN.md)
 
-Header-only, sender/receiver-native async channels, composable stream pipelines, and callback bridges for **NVIDIA `stdexec`** and **C++26 `std::execution`**.
+Header-only, **Tokio-inspired** sender/receiver-native async channels, composable stream pipelines, and callback bridges for **NVIDIA `stdexec`** and **C++26 `std::execution`**.
+
+Think of it as bringing Rust's `tokio::sync` channels and `tokio_stream` / `futures::Stream` ergonomics to C++20 P2300 senders/receivers — scheduling and execution stay with `stdexec` / `std::execution`.
+
+| `exec-conduit` | Rust / Tokio equivalent |
+| --- | --- |
+| `oneshot` | `tokio::sync::oneshot` |
+| `mpsc` (`unbounded`, `bounded`, rendezvous, `lockfree_unbounded`) | `tokio::sync::mpsc` |
+| `broadcast` (`broadcast_lagged`) | `tokio::sync::broadcast` |
+| `watch` (`borrow`, `mark_changed`) | `tokio::sync::watch` |
+| `async_stream` adaptors & `StreamMap` | `tokio_stream::StreamExt` / `StreamMap` |
 
 ## What's Inside
 
@@ -191,17 +201,66 @@ All headers go through [`exec_compat.hpp`](include/exec_conduit/exec_compat.hpp)
 | Option | Default | Description |
 | --- | --- | --- |
 | `EXEC_CONDUIT_USE_STD_EXECUTION` | `OFF` | Use C++26 `<execution>` + `<stop_token>` instead of `stdexec` |
-| `EXEC_CONDUIT_ENABLE_BRIDGE` | `ON` | Enable callback bridge headers (`Boost::smart_ptr`) |
-| `EXEC_CONDUIT_ENABLE_CONCURRENTQUEUE` | `OFF` | Enable `mpsc::lockfree_unbounded` (`unofficial::concurrentqueue`) |
+| `EXEC_CONDUIT_ENABLE_BRIDGE` | `ON` | Enable callback bridge headers (`Boost::smart_ptr` or `Boost::headers`) |
+| `EXEC_CONDUIT_ENABLE_CONCURRENTQUEUE` | `OFF` | Enable `mpsc::lockfree_unbounded` (`unofficial::concurrentqueue` or `concurrentqueue`) |
+| `EXEC_CONDUIT_INSTALL` | `ON` (top-level) | Generate install rules and exported CMake package configs |
+| `EXEC_CONDUIT_INSTALL_CPS` | `OFF` | Install CPS (`exec-conduit.cps`) package metadata (requires CMake >= 4.3; dependencies must use canonical CPS namespaces) |
 | `EXEC_CONDUIT_BUILD_TESTS` | `ON` (top-level) | Build Catch2 unit tests |
 | `EXEC_CONDUIT_BUILD_EXAMPLES` | `OFF` | Build `examples/quickstart.cpp` |
 
 ### CMake Integration
 
+**Installed package (`find_package`):**
+
 ```cmake
 find_package(exec-conduit CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE exec_conduit::exec_conduit)
 ```
+
+**Source subdirectory (`FetchContent` / `add_subdirectory`):**
+
+`EXEC_CONDUIT_INSTALL` and `EXEC_CONDUIT_BUILD_TESTS` default to `OFF` when consumed as a subproject. Ensure your dependencies (`stdexec`, and optionally `Boost` / `concurrentqueue`) are already available to CMake.
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(
+    exec-conduit
+    GIT_REPOSITORY https://github.com/deretame/exec-conduit.git
+    GIT_TAG v0.2.2
+)
+FetchContent_MakeAvailable(exec-conduit)
+
+target_link_libraries(my_app PRIVATE exec_conduit::exec_conduit)
+```
+
+> **Note on CPS (`EXEC_CONDUIT_INSTALL_CPS`):** With CMake 4.3+, setting `-DEXEC_CONDUIT_INSTALL_CPS=ON` emits `cps/exec-conduit/exec-conduit.cps` alongside the standard CMake config files. Currently CMake requires every linked dependency target to reside in its package's canonical namespace (e.g. `stdexec::*`), so it works out of the box with zero-dependency builds (`EXEC_CONDUIT_USE_STD_EXECUTION=ON` + `EXEC_CONDUIT_ENABLE_BRIDGE=OFF`) or packages using canonical namespaces, whereas vcpkg's current `STDEXEC::stdexec` / `Boost::smart_ptr` targets are rejected by CMake's CPS exporter.
+
+### Conan 2 Usage
+
+Submitted to ConanCenterIndex ([conan-io/conan-center-index#31807](https://github.com/conan-io/conan-center-index/pull/31807)). Until merged, export the recipe directly from this repository:
+
+```bash
+conan create conan/all --version=0.2.2 -s compiler.cppstd=20 -o "boost/*:header_only=True" --build=missing
+```
+
+In `conanfile.txt`:
+
+```ini
+[requires]
+exec-conduit/0.2.2
+
+[options]
+boost/*:header_only=True
+
+[generators]
+CMakeDeps
+CMakeToolchain
+```
+
+- Default options: `use_std_execution=False`, `with_bridge=True`, `with_concurrentqueue=False`.
+- Disable Boost dependency: `-o "exec-conduit/*:with_bridge=False"`.
+- Enable lock-free `mpsc::lockfree_unbounded`: `-o "exec-conduit/*:with_concurrentqueue=True"`.
+- Note: ConanCenter's `boost` defaults to `header_only=False`. Pass `-o "boost/*:header_only=True"` if you do not need compiled Boost libraries.
 
 ### vcpkg Usage
 

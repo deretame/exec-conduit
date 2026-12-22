@@ -10,6 +10,10 @@ option(EXEC_CONDUIT_ENABLE_BRIDGE
     "Enable callback bridge headers (requires boost-smart-ptr)" ON)
 option(EXEC_CONDUIT_ENABLE_CONCURRENTQUEUE
     "Enable mpsc::lockfree_unbounded backed by moodycamel::ConcurrentQueue" OFF)
+option(EXEC_CONDUIT_INSTALL
+    "Generate install rules for exec-conduit" ${PROJECT_IS_TOP_LEVEL})
+option(EXEC_CONDUIT_INSTALL_CPS
+    "Install CPS package metadata (requires CMake >= 4.3)" OFF)
 option(EXEC_CONDUIT_BUILD_TESTS
     "Build exec-conduit unit tests" ${PROJECT_IS_TOP_LEVEL})
 option(EXEC_CONDUIT_BUILD_EXAMPLES
@@ -108,45 +112,60 @@ else()
     target_compile_definitions(exec_conduit INTERFACE EXEC_CONDUIT_ENABLE_CONCURRENTQUEUE=0)
 endif()
 
-if(WIN32)
-    target_compile_definitions(exec_conduit INTERFACE NOMINMAX WIN32_LEAN_AND_MEAN)
+if(EXEC_CONDUIT_INSTALL)
+    install(TARGETS exec_conduit
+        EXPORT exec-conduit-targets
+    )
+
+    install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/"
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+    )
+
+    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/include/exec_conduit/config.hpp"
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/exec_conduit"
+    )
+
+    install(EXPORT exec-conduit-targets
+        FILE exec-conduit-targets.cmake
+        NAMESPACE exec_conduit::
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/exec-conduit"
+    )
+
+    configure_package_config_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/exec-conduit-config.cmake.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/exec-conduit-config.cmake"
+        INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/exec-conduit"
+    )
+
+    write_basic_package_version_file(
+        "${CMAKE_CURRENT_BINARY_DIR}/exec-conduit-config-version.cmake"
+        VERSION "${PROJECT_VERSION}"
+        COMPATIBILITY SameMinorVersion
+    )
+
+    install(FILES
+        "${CMAKE_CURRENT_BINARY_DIR}/exec-conduit-config.cmake"
+        "${CMAKE_CURRENT_BINARY_DIR}/exec-conduit-config-version.cmake"
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/exec-conduit"
+    )
+
+    if(EXEC_CONDUIT_INSTALL_CPS)
+        if(CMAKE_VERSION VERSION_LESS 4.3)
+            message(FATAL_ERROR
+                "EXEC_CONDUIT_INSTALL_CPS requires CMake 4.3 or newer (found ${CMAKE_VERSION}).")
+        endif()
+        install(PACKAGE_INFO exec-conduit
+            EXPORT exec-conduit-targets
+            VERSION "${PROJECT_VERSION}"
+            VERSION_SCHEMA simple
+            COMPAT_VERSION "0.2.0"
+            LICENSE "MIT"
+            DESCRIPTION "Tokio-inspired sender/receiver-native async channels, composable streams, and callback bridges for stdexec and C++26 std::execution"
+            HOMEPAGE_URL "https://github.com/deretame/exec-conduit"
+            DEFAULT_TARGETS exec_conduit
+        )
+    endif()
 endif()
-
-install(TARGETS exec_conduit
-    EXPORT exec-conduit-targets
-)
-
-install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/"
-    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
-)
-
-install(FILES "${CMAKE_CURRENT_BINARY_DIR}/include/exec_conduit/config.hpp"
-    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/exec_conduit"
-)
-
-install(EXPORT exec-conduit-targets
-    FILE exec-conduit-targets.cmake
-    NAMESPACE exec_conduit::
-    DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/exec-conduit"
-)
-
-configure_package_config_file(
-    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/exec-conduit-config.cmake.in"
-    "${CMAKE_CURRENT_BINARY_DIR}/exec-conduit-config.cmake"
-    INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/exec-conduit"
-)
-
-write_basic_package_version_file(
-    "${CMAKE_CURRENT_BINARY_DIR}/exec-conduit-config-version.cmake"
-    VERSION "${PROJECT_VERSION}"
-    COMPATIBILITY SameMinorVersion
-)
-
-install(FILES
-    "${CMAKE_CURRENT_BINARY_DIR}/exec-conduit-config.cmake"
-    "${CMAKE_CURRENT_BINARY_DIR}/exec-conduit-config-version.cmake"
-    DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/exec-conduit"
-)
 
 if(EXEC_CONDUIT_BUILD_TESTS)
     enable_testing()

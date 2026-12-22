@@ -2,7 +2,17 @@
 
 [English](README.md) | 中文
 
-纯头文件（header-only）、基于 Sender/Receiver 原生设计的异步通道、可组合异步流管道与回调桥接库，同时支持 **NVIDIA `stdexec`** 与 **C++26 `std::execution`**。
+纯头文件（header-only）、**受 Rust Tokio 启发（Tokio-inspired）**、基于 Sender/Receiver 原生设计的异步通道、可组合异步流管道与回调桥接库，同时支持 **NVIDIA `stdexec`** 与 **C++26 `std::execution`**。
+
+你可以把它理解为把 Rust `tokio::sync` 通道和 `tokio_stream` / `futures::Stream` 的使用体验带到 C++20 P2300 sender/receiver 生态里——运行时调度本身仍交给 `stdexec` / `std::execution`。
+
+| `exec-conduit` | Rust / Tokio 对应概念 |
+| --- | --- |
+| `oneshot` | `tokio::sync::oneshot` |
+| `mpsc`（`unbounded`、`bounded`、rendezvous、`lockfree_unbounded`） | `tokio::sync::mpsc` |
+| `broadcast`（`broadcast_lagged`） | `tokio::sync::broadcast` |
+| `watch`（`borrow`、`mark_changed`） | `tokio::sync::watch` |
+| `async_stream` 算子与 `StreamMap` | `tokio_stream::StreamExt` / `StreamMap` |
 
 ## 模块一览
 
@@ -191,17 +201,66 @@ auto res = exec_conduit::exec::sync_wait(std::move(erased));
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
 | `EXEC_CONDUIT_USE_STD_EXECUTION` | `OFF` | 使用 C++26 `<execution>` + `<stop_token>` 替代 `stdexec` |
-| `EXEC_CONDUIT_ENABLE_BRIDGE` | `ON` | 启用回调桥接头文件（依赖 `Boost::smart_ptr`） |
-| `EXEC_CONDUIT_ENABLE_CONCURRENTQUEUE` | `OFF` | 启用 `mpsc::lockfree_unbounded`（依赖 `unofficial::concurrentqueue`） |
+| `EXEC_CONDUIT_ENABLE_BRIDGE` | `ON` | 启用回调桥接头文件（依赖 `Boost::smart_ptr` 或 `Boost::headers`） |
+| `EXEC_CONDUIT_ENABLE_CONCURRENTQUEUE` | `OFF` | 启用 `mpsc::lockfree_unbounded`（依赖 `unofficial::concurrentqueue` 或 `concurrentqueue`） |
+| `EXEC_CONDUIT_INSTALL` | `ON`（顶层工程时） | 生成 install 规则与 CMake 包导出文件 |
+| `EXEC_CONDUIT_INSTALL_CPS` | `OFF` | 安装 CPS（`exec-conduit.cps`）包元数据（需要 CMake >= 4.3，且依赖目标需满足规范 CPS 命名空间） |
 | `EXEC_CONDUIT_BUILD_TESTS` | `ON`（顶层工程时） | 构建 Catch2 单元测试 |
 | `EXEC_CONDUIT_BUILD_EXAMPLES` | `OFF` | 构建 `examples/quickstart.cpp` |
 
 ### CMake 接入
 
+**已安装包引入（`find_package`）：**
+
 ```cmake
 find_package(exec-conduit CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE exec_conduit::exec_conduit)
 ```
+
+**源码子工程引入（`FetchContent` / `add_subdirectory`）：**
+
+作为子工程引入时，`EXEC_CONDUIT_INSTALL` 与 `EXEC_CONDUIT_BUILD_TESTS` 会自动默认为 `OFF`。请确保依赖（`stdexec` 以及可选的 `Boost` / `concurrentqueue`）在父工程中已可被 CMake 找到。
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(
+    exec-conduit
+    GIT_REPOSITORY https://github.com/deretame/exec-conduit.git
+    GIT_TAG v0.2.2
+)
+FetchContent_MakeAvailable(exec-conduit)
+
+target_link_libraries(my_app PRIVATE exec_conduit::exec_conduit)
+```
+
+> **关于 CPS（`EXEC_CONDUIT_INSTALL_CPS`）：** 在 CMake 4.3+ 下开启 `-DEXEC_CONDUIT_INSTALL_CPS=ON` 会同时生成 `cps/exec-conduit/exec-conduit.cps`。当前 CMake 要求所有被链接的依赖目标位于其所属包的规范命名空间下（如 `stdexec::*`），因此在零依赖配置（`EXEC_CONDUIT_USE_STD_EXECUTION=ON` + `EXEC_CONDUIT_ENABLE_BRIDGE=OFF`）或使用规范命名空间的依赖下可直接生成；而目前 vcpkg 提供的 `STDEXEC::stdexec` / `Boost::smart_ptr` 会被 CMake 的 CPS 导出校验拒绝。
+
+### Conan 2 使用
+
+已向 ConanCenterIndex 提交 PR（[conan-io/conan-center-index#31807](https://github.com/conan-io/conan-center-index/pull/31807)）。合并前可直接从本仓库 `conan/all` 本地导出：
+
+```bash
+conan create conan/all --version=0.2.2 -s compiler.cppstd=20 -o "boost/*:header_only=True" --build=missing
+```
+
+`conanfile.txt` 示例：
+
+```ini
+[requires]
+exec-conduit/0.2.2
+
+[options]
+boost/*:header_only=True
+
+[generators]
+CMakeDeps
+CMakeToolchain
+```
+
+- 默认 options：`use_std_execution=False`、`with_bridge=True`、`with_concurrentqueue=False`。
+- 不引入 Boost：`-o "exec-conduit/*:with_bridge=False"`。
+- 启用无锁 `mpsc::lockfree_unbounded`：`-o "exec-conduit/*:with_concurrentqueue=True"`。
+- 提示：ConanCenter 的 `boost` 默认 `header_only=False`，如不需要编译版 Boost 库请传入 `-o "boost/*:header_only=True"`。
 
 ### vcpkg 使用
 

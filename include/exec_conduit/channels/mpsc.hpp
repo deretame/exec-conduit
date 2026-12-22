@@ -18,7 +18,7 @@
 
 namespace exec_conduit::mpsc {
 
-inline constexpr std::size_t kUnbounded = std::numeric_limits<std::size_t>::max();
+inline constexpr std::size_t kUnbounded = (std::numeric_limits<std::size_t>::max)();
 
 template <channel_value T> class Receiver;
 template <channel_value T> class Sender;
