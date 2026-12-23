@@ -237,10 +237,23 @@ target_link_libraries(my_app PRIVATE exec_conduit::exec_conduit)
 
 ### Conan 2 Usage
 
-Submitted to ConanCenterIndex ([conan-io/conan-center-index#31807](https://github.com/conan-io/conan-center-index/pull/31807)). Until merged, export the recipe directly from this repository:
+Not yet in ConanCenterIndex (see [conan-io/conan-center-index#31807](https://github.com/conan-io/conan-center-index/pull/31807) — deferred until the project has a longer release history and wider external adoption).
+
+**Consume directly from GitHub (Conan 2.35+, experimental):**
+
+A root [`conanfile.py`](conanfile.py) is provided so consumers can use Conan's [`git` requirement](https://docs.conan.io/2/devops/git_requires.html#example) in `conanfile.py` (not supported in `conanfile.txt` or `--requires`):
+
+```python
+def requirements(self):
+    self.requires("exec-conduit/0.2.2", git="deretame/exec-conduit")
+    # For release tags that include the root conanfile.py (after v0.2.2):
+    # self.requires("exec-conduit/0.2.3", git="deretame/exec-conduit@v0.2.3")
+```
+
+**Or export locally:**
 
 ```bash
-conan create conan/all --version=0.2.2 -s compiler.cppstd=20 -o "boost/*:header_only=True" --build=missing
+conan create . -tf conan/all/test_package -s compiler.cppstd=20 -o "boost/*:header_only=True" --build=missing
 ```
 
 In `conanfile.txt`:

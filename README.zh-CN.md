@@ -237,10 +237,23 @@ target_link_libraries(my_app PRIVATE exec_conduit::exec_conduit)
 
 ### Conan 2 使用
 
-已向 ConanCenterIndex 提交 PR（[conan-io/conan-center-index#31807](https://github.com/conan-io/conan-center-index/pull/31807)）。合并前可直接从本仓库 `conan/all` 本地导出：
+暂未收录至 ConanCenterIndex（见 [conan-io/conan-center-index#31807](https://github.com/conan-io/conan-center-index/pull/31807)——需等待更长的发布历史与外部采用后再重新提交）。
+
+**直接从 GitHub 引入（Conan 2.35+，实验性特性）：**
+
+仓库根目录已提供 [`conanfile.py`](conanfile.py)，可在消费者的 `conanfile.py` 中使用 Conan 的 [`git` 依赖语法](https://docs.conan.io/2/devops/git_requires.html#example)（不支持 `conanfile.txt` 或 `--requires`）：
+
+```python
+def requirements(self):
+    self.requires("exec-conduit/0.2.2", git="deretame/exec-conduit")
+    # 包含根目录 conanfile.py 的后续版本 tag（v0.2.2 之后）也可直接锁定 tag：
+    # self.requires("exec-conduit/0.2.3", git="deretame/exec-conduit@v0.2.3")
+```
+
+**或者本地导出：**
 
 ```bash
-conan create conan/all --version=0.2.2 -s compiler.cppstd=20 -o "boost/*:header_only=True" --build=missing
+conan create . -tf conan/all/test_package -s compiler.cppstd=20 -o "boost/*:header_only=True" --build=missing
 ```
 
 `conanfile.txt` 示例：
