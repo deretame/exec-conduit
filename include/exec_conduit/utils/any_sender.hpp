@@ -104,7 +104,8 @@ template <typename T> struct AnyNeverThunk {
 
 struct AnyOpOps {
     void (*start)(void *);
-    void (*destroy)(void *) noexcept;
+    void (*destroy_inline)(void *) noexcept;
+    void (*destroy_heap)(void *) noexcept;
 };
 
 template <typename Op> const AnyOpOps *any_op_ops_for() {
@@ -112,12 +113,14 @@ template <typename Op> const AnyOpOps *any_op_ops_for() {
     static constexpr AnyOpOps kOps{
         [](void *op) { exec::start(*static_cast<Bare *>(op)); },
         [](void *op) noexcept { static_cast<Bare *>(op)->~Bare(); },
+        [](void *op) noexcept { delete static_cast<Bare *>(op); },
     };
     return &kOps;
 }
 
 template <typename T, std::size_t OpSbo> struct AnySenderOps {
-    void (*destroy)(void *self) noexcept;
+    void (*destroy_inline)(void *self) noexcept;
+    void (*destroy_heap)(void *self) noexcept;
     void (*move_to)(void *src, void *dst) noexcept;
     const AnyOpOps *(*connect_op)(void *sender, void *op_buffer, void *receiver,
                                   const AnyRecvOps<T> *recv_ops, AnyTokenKind kind,
@@ -143,6 +146,7 @@ template <typename T, typename S, std::size_t OpSbo>
 const AnySenderOps<T, OpSbo> *any_sender_ops_for() {
     static constexpr AnySenderOps<T, OpSbo> kOps{
         [](void *self) noexcept { static_cast<S *>(self)->~S(); },
+        [](void *self) noexcept { delete static_cast<S *>(self); },
         [](void *src, void *dst) noexcept {
             new (dst) S(std::move(*static_cast<S *>(src)));
             static_cast<S *>(src)->~S();
@@ -183,10 +187,9 @@ template <typename T, typename R, std::size_t OpSbo> class AnySenderOp {
             return;
         }
         if (heap_ != nullptr) {
-            op_ops_->destroy(heap_);
-            ::operator delete(heap_);
+            op_ops_->destroy_heap(heap_);
         } else {
-            op_ops_->destroy(op_buffer());
+            op_ops_->destroy_inline(op_buffer());
         }
     }
 
@@ -266,10 +269,9 @@ class AnySender {
             return;
         }
         if (heap_ != nullptr) {
-            sender_ops_->destroy(heap_);
-            ::operator delete(heap_);
+            sender_ops_->destroy_heap(heap_);
         } else {
-            sender_ops_->destroy(sender_buffer());
+            sender_ops_->destroy_inline(sender_buffer());
         }
         sender_ops_ = nullptr;
         heap_ = nullptr;

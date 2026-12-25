@@ -9,7 +9,7 @@ required_conan_version = ">=2.0"
 
 class ExecConduitConan(ConanFile):
     name = "exec-conduit"
-    version = "0.2.2"
+    version = "0.2.3"
     description = (
         "Sender/receiver-native async channels, composable streams, and "
         "callback bridges for stdexec and C++26 std::execution"

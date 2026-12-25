@@ -23,8 +23,8 @@ Think of it as bringing Rust's `tokio::sync` channels and `tokio_stream` / `futu
   - `watch` — SPMC latest-value channel with version tracking, `mark_changed()`, zero-alloc intrusive wakeups, and lock-free atomic `borrow()` for small lock-free trivially copyable types.
 - **Async Streams** (`exec_conduit/stream/async_stream.hpp`): statically composed sender-native pipelines with `operator|`.
   - Sources: `empty`, `once`, `from_vector`, `interval_on`.
-  - Adaptors: `async_map`, `async_filter`, `async_take`, `async_take_while`, `async_skip`, `async_skip_while`, `async_scan`, `async_flat_map`, `async_zip`, `merge`, `async_merge` (`stdexec` backend).
-  - Consumers: `async_for_each`, `async_fold`, `collect`, `count`, `first` (pure stack-safe trampoline senders, zero coroutine frame — work without `task`); `subscribe` (guarded by `EXEC_CONDUIT_HAS_TASK && EXEC_CONDUIT_HAS_ASYNC_SCOPE`).
+  - Adaptors: `async_map`, `async_filter`, `async_take`, `async_take_while`, `async_skip`, `async_skip_while`, `async_scan`, `async_flat_map`, `async_zip`, `merge`, `async_merge`.
+  - Consumers: `async_for_each`, `async_fold`, `collect`, `count`, `first`, `subscribe` (all pure stack-safe P2300 state machines — zero coroutine `task`, zero `async_scope`, work on both `stdexec` and C++26 `std::execution`).
   - Erasure & fan-in: `AnyAsyncStream` (powered by `exec_conduit::AnySender`), `StreamMap`.
 - **Utilities** (`exec_conduit/utils/`):
   - `AnySender<T, SenderSbo, OpSbo>` — move-only type-erased sender with configurable inline SBO (no Boost dependency).
@@ -142,7 +142,7 @@ map.insert("beta", ec::once(99) | ec::async_map([](int v) { return v + 1; }));
 auto entries = ec::exec::sync_wait(ec::collect(std::move(map)));
 ```
 
-### 6. Push-based `subscribe` (`stdexec` backend)
+### 6. Push-based `subscribe`
 
 ```cpp
 auto sub = ec::subscribe(
@@ -226,7 +226,7 @@ include(FetchContent)
 FetchContent_Declare(
     exec-conduit
     GIT_REPOSITORY https://github.com/deretame/exec-conduit.git
-    GIT_TAG v0.2.2
+    GIT_TAG v0.2.3
 )
 FetchContent_MakeAvailable(exec-conduit)
 
@@ -245,9 +245,7 @@ A root [`conanfile.py`](conanfile.py) is provided so consumers can use Conan's [
 
 ```python
 def requirements(self):
-    self.requires("exec-conduit/0.2.2", git="deretame/exec-conduit")
-    # For release tags that include the root conanfile.py (after v0.2.2):
-    # self.requires("exec-conduit/0.2.3", git="deretame/exec-conduit@v0.2.3")
+    self.requires("exec-conduit/0.2.3", git="deretame/exec-conduit@v0.2.3")
 ```
 
 **Or export locally:**
@@ -260,7 +258,7 @@ In `conanfile.txt`:
 
 ```ini
 [requires]
-exec-conduit/0.2.2
+exec-conduit/0.2.3
 
 [options]
 boost/*:header_only=True

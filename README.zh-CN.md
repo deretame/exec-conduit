@@ -23,8 +23,8 @@
   - `watch` — 单生产者多消费者最新值通道，带版本号、`mark_changed()`、零堆分配侵入式唤醒，以及对小标量类型的无锁 `borrow()` 快路径。
 - **异步流**（`exec_conduit/stream/async_stream.hpp`）：基于 `operator|` 静态组合的 sender 原生流管道。
   - 源：`empty`、`once`、`from_vector`、`interval_on`。
-  - 算子：`async_map`、`async_filter`、`async_take`、`async_take_while`、`async_skip`、`async_skip_while`、`async_scan`、`async_flat_map`、`async_zip`、`merge`、`async_merge`（`stdexec` 后端）。
-  - 消费者：`async_for_each`、`async_fold`、`collect`、`count`、`first`（纯栈安全 trampoline sender，零协程帧，不依赖 `task`）；`subscribe`（受 `EXEC_CONDUIT_HAS_TASK && EXEC_CONDUIT_HAS_ASYNC_SCOPE` 控制）。
+  - 算子：`async_map`、`async_filter`、`async_take`、`async_take_while`、`async_skip`、`async_skip_while`、`async_scan`、`async_flat_map`、`async_zip`、`merge`、`async_merge`。
+  - 消费者：`async_for_each`、`async_fold`、`collect`、`count`、`first`、`subscribe`（全部为纯栈安全 P2300 状态机，零协程 `task`、零 `async_scope`，同时支持 `stdexec` 与 C++26 `std::execution`）。
   - 类型擦除与扇入：`AnyAsyncStream`（内部使用自家 `exec_conduit::AnySender`）、`StreamMap`。
 - **通用工具**（`exec_conduit/utils/`）：
   - `AnySender<T, SenderSbo, OpSbo>` — 仅可移动的类型擦除 sender，可配置内联 SBO（**不依赖 Boost**）。
@@ -142,7 +142,7 @@ map.insert("beta", ec::once(99) | ec::async_map([](int v) { return v + 1; }));
 auto entries = ec::exec::sync_wait(ec::collect(std::move(map)));
 ```
 
-### 6. 推送式消费 `subscribe`（`stdexec` 后端）
+### 6. 推送式消费 `subscribe`
 
 ```cpp
 auto sub = ec::subscribe(
@@ -226,7 +226,7 @@ include(FetchContent)
 FetchContent_Declare(
     exec-conduit
     GIT_REPOSITORY https://github.com/deretame/exec-conduit.git
-    GIT_TAG v0.2.2
+    GIT_TAG v0.2.3
 )
 FetchContent_MakeAvailable(exec-conduit)
 
@@ -245,9 +245,7 @@ target_link_libraries(my_app PRIVATE exec_conduit::exec_conduit)
 
 ```python
 def requirements(self):
-    self.requires("exec-conduit/0.2.2", git="deretame/exec-conduit")
-    # 包含根目录 conanfile.py 的后续版本 tag（v0.2.2 之后）也可直接锁定 tag：
-    # self.requires("exec-conduit/0.2.3", git="deretame/exec-conduit@v0.2.3")
+    self.requires("exec-conduit/0.2.3", git="deretame/exec-conduit@v0.2.3")
 ```
 
 **或者本地导出：**
@@ -260,7 +258,7 @@ conan create . -tf conan/all/test_package -s compiler.cppstd=20 -o "boost/*:head
 
 ```ini
 [requires]
-exec-conduit/0.2.2
+exec-conduit/0.2.3
 
 [options]
 boost/*:header_only=True
