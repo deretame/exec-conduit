@@ -1,4 +1,7 @@
 sources:
+  "0.2.3":
+    url: "https://github.com/deretame/exec-conduit/archive/refs/tags/v0.2.3.tar.gz"
+    sha256: "d5daa014c04323dffd5ded2e57d33b4cb28df8f045b4e10a48c4311943d959df"
   "0.2.2":
     url: "https://github.com/deretame/exec-conduit/archive/refs/tags/v0.2.2.tar.gz"
     sha256: "2136401f4ae9d528acad2f58bf3065e51fb0908ed8844abb82c28dbb6ea1c2bb"
