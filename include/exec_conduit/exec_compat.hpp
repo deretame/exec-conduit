@@ -83,9 +83,9 @@ using std::execution::continues_on;
 using std::execution::just;
 using std::execution::let_stopped;
 using std::execution::starts_on;
-using std::execution::sync_wait;
 using std::execution::then;
 using std::execution::upon_error;
+using std::this_thread::sync_wait;
 
 // Stop tokens (namespace std:: in C++26 <stop_token>)
 using std::get_stop_token;

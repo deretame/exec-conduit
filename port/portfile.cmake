@@ -9,16 +9,8 @@ vcpkg_from_github(
     HEAD_REF main
 )
 
-if("stdexec" IN_LIST FEATURES AND "std-execution" IN_LIST FEATURES)
-    message(FATAL_ERROR "Features 'stdexec' and 'std-execution' are mutually exclusive.")
-endif()
-if(NOT "stdexec" IN_LIST FEATURES AND NOT "std-execution" IN_LIST FEATURES)
-    message(FATAL_ERROR "Enable either 'stdexec' or 'std-execution' feature.")
-endif()
-
 vcpkg_check_features(OUT_FEATURE_OPTIONS FEATURE_OPTIONS
     FEATURES
-        "std-execution"   EXEC_CONDUIT_USE_STD_EXECUTION
         "bridge"          EXEC_CONDUIT_ENABLE_BRIDGE
         "concurrentqueue" EXEC_CONDUIT_ENABLE_CONCURRENTQUEUE
 )
@@ -27,6 +19,7 @@ vcpkg_cmake_configure(
     SOURCE_PATH "${SOURCE_PATH}"
     OPTIONS
         ${FEATURE_OPTIONS}
+        -DEXEC_CONDUIT_USE_STD_EXECUTION=OFF
         -DEXEC_CONDUIT_BUILD_TESTS=OFF
 )
 

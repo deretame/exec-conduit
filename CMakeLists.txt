@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(exec-conduit VERSION 0.2.3 LANGUAGES CXX)
+project(exec-conduit VERSION 0.2.4 LANGUAGES CXX)
 
 include(CMakePackageConfigHelpers)
 include(GNUInstallDirs)

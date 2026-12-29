@@ -5,13 +5,15 @@
 #include <exec_conduit/exec_compat.hpp>
 
 #if defined(__has_include)
-    #if __has_include(<moodycamel/concurrentqueue.h>)
+    #if __has_include(<concurrentqueue/moodycamel/concurrentqueue.h>)
+        #include <concurrentqueue/moodycamel/concurrentqueue.h>
+    #elif __has_include(<moodycamel/concurrentqueue.h>)
         #include <moodycamel/concurrentqueue.h>
     #else
         #include <concurrentqueue.h>
     #endif
 #else
-    #include <moodycamel/concurrentqueue.h>
+    #include <concurrentqueue/moodycamel/concurrentqueue.h>
 #endif
 
 #include <atomic>
